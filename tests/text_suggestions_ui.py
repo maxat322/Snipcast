@@ -237,3 +237,4 @@ with sync_playwright() as p:
     browser.close()
 (OUT/'results.json').write_text(json.dumps(results,ensure_ascii=False,indent=2),encoding='utf8')
 print('PASS: '+'; '.join(results))
+

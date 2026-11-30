@@ -49,6 +49,7 @@ export type ScreenshotPreset = {
 export type AppConfig = {
   commands?: import("./commands/model").CommandsConfig;
   textSuggestions?: TextSuggestionsConfig;
+  spellcheck?: SpellcheckConfig;
   paletteHotkey: string;
   paletteHotkeySecondary?: string;
   autostart: boolean;
@@ -94,12 +95,39 @@ export type TextSuggestionsView = {
   theme: string;
   placement: string;
   form?: {session: number; text: string; title: string; pageSize?: number} | null;
+  spell?: SpellPopupView | null;
 };
 export const DEFAULT_TEXT_SUGGESTIONS: TextSuggestionsConfig = {
   enabled: true, mode: "automatic", trigger: "=",
   searchText: false, minChars: 3,
   toggleHotkey: "F9", excludedApps: [],
 };
+
+export interface SpellcheckConfig {
+  enabled: boolean;
+  triggerSpace: boolean;
+  triggerPunctuation: boolean;
+  triggerEnter: boolean;
+  showPopup: boolean;
+  toggleHotkey: string;
+  excludedApps: string[];
+}
+export const DEFAULT_SPELLCHECK: SpellcheckConfig = {
+  enabled: true,
+  triggerSpace: true,
+  triggerPunctuation: true,
+  triggerEnter: false,
+  showPopup: true,
+  toggleHotkey: "",
+  excludedApps: ["code.exe", "windowsterminal.exe", "cmd.exe", "powershell.exe", "pwsh.exe"],
+};
+export interface SpellPopupView {
+  mode: "ambiguous" | "corrected" | "learn";
+  original: string;
+  corrected?: string;
+  candidates: string[];
+  selected: number;
+}
 
 /** Одно сообщение чата ИИ-агента (история хранится на бэкене). */
 export type AiChatMessage = {

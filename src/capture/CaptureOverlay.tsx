@@ -338,6 +338,19 @@ function IconCopy() {
   );
 }
 
+function IconToolbarGrip() {
+  return (
+    <svg width="10" height="18" viewBox="0 0 10 18" fill="none" aria-hidden>
+      <circle cx="2.5" cy="3" r="1.35" fill="currentColor" />
+      <circle cx="7.5" cy="3" r="1.35" fill="currentColor" />
+      <circle cx="2.5" cy="9" r="1.35" fill="currentColor" />
+      <circle cx="7.5" cy="9" r="1.35" fill="currentColor" />
+      <circle cx="2.5" cy="15" r="1.35" fill="currentColor" />
+      <circle cx="7.5" cy="15" r="1.35" fill="currentColor" />
+    </svg>
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Компонент
 // ---------------------------------------------------------------------------
@@ -427,6 +440,17 @@ export function CaptureOverlay({ pinEditor }: { pinEditor?: PinAnnotationTarget 
   const quickHover=useQuickSaveHover(setQuickOpen,busy);
   const [tbSize, setTbSize] = useState<{ w: number; h: number } | null>(null);
   const [optsSize,setOptsSize]=useState({w:0,h:0});
+  const [toolbarPos, setToolbarPos] = useState<Pt | null>(null);
+  const [toolbarDragging, setToolbarDragging] = useState(false);
+  const toolbarPosRef = useRef<Pt | null>(null);
+  toolbarPosRef.current = toolbarPos;
+  const toolbarSideRef = useRef<"above" | "below">("below");
+  const toolbarDragRef = useRef<{
+    pointerId: number;
+    grabOffset: Pt;
+    prevPos: Pt | null;
+    prevSide: "above" | "below";
+  } | null>(null);
 
   const dragRef = useRef<Drag | null>(null);
   const holdRef = useRef<{ timer: number; fired: boolean } | null>(null);
@@ -502,7 +526,11 @@ export function CaptureOverlay({ pinEditor }: { pinEditor?: PinAnnotationTarget 
   useLayoutEffect(() => {
     if (!pinEditor || !pinRect) return;
     const old=previousPinRect.current;
-    if(old){scene.translate(pinRect.x-old.x,pinRect.y-old.y);textTool.translate(pinRect.x-old.x,pinRect.y-old.y);}
+    if(old){
+      const dx=pinRect.x-old.x,dy=pinRect.y-old.y;
+      scene.translate(dx,dy);textTool.translate(dx,dy);
+      if(dx||dy)setToolbarPos(prev=>prev?{x:prev.x+dx,y:prev.y+dy}:null);
+    }
     previousPinRect.current=pinRect;
     selRef.current = pinRect; setSel(pinRect);
     setK(pinEditor.width/pinRect.w);
@@ -575,7 +603,7 @@ export function CaptureOverlay({ pinEditor }: { pinEditor?: PinAnnotationTarget 
         sourcePlacementRef.current=placement;setSourcePlacement(placement);setInfo(source);setImgUrl(saved.url);setK(saved.scale/ratio);scene.restore(saved.scene);
         if(saved.placement)scene.translate(-saved.placement.x,-saved.placement.y);if(ratio!==1)scene.scale(ratio,ratio);if(placement&&(placement.x||placement.y))scene.translate(placement.x,placement.y);
         setSel(saved.selection?{x:(saved.selection.x-(saved.placement?.x??0))*ratio+(placement?.x??0),y:(saved.selection.y-(saved.placement?.y??0))*ratio+(placement?.y??0),w:saved.selection.w*ratio,h:saved.selection.h*ratio}:null);
-        setTool(saved.tool);setSelectedId(saved.selectedId);
+        setTool(saved.tool);setSelectedId(saved.selectedId);setToolbarPos(null);
         historySourceId.current=null;setHistoryPosition(-1);
       }else{
         const item=historyEntries.current[next]!;
@@ -590,7 +618,7 @@ export function CaptureOverlay({ pinEditor }: { pinEditor?: PinAnnotationTarget 
         historySourceId.current=entry.id;setInfo({...currentCapture.current!.info!,candidates:[],preset:undefined,cursorImage:null});setImgUrl(url);
         scene.reset();
         setShapes(transformAnnotations(entry.annotations??[],fit,placement).map(shape=>({...shape,id:idSeqRef.current++})));
-        setTool(null);setSelectedId(null);setSelecting(false);
+        setTool(null);setSelectedId(null);setSelecting(false);setToolbarPos(null);
         setSel({x:placement.x+entry.selection.x*fit,y:placement.y+entry.selection.y*fit,w:entry.selection.width*fit,h:entry.selection.height*fit});setHistoryPosition(next);
       }
     }catch(err){
@@ -691,6 +719,9 @@ export function CaptureOverlay({ pinEditor }: { pinEditor?: PinAnnotationTarget 
       setTool(null);
       textTool.reset();
       dragRef.current = null;
+      toolbarDragRef.current = null;
+      setToolbarDragging(false);
+      setToolbarPos(null);
       setToast(null);
       setQuickOpen(false);
       setLoadError("");
@@ -1184,6 +1215,7 @@ export function CaptureOverlay({ pinEditor }: { pinEditor?: PinAnnotationTarget 
     const inf = infoRef.current;
     const proposed = inf ? proposedRect(candidateIndexRef.current, pt, assistRef.current.mode, inf, vpRef.current) : null;
     dragRef.current = { mode: "new", start: pt, proposed, manual: false };
+    setToolbarPos(null);
     setSelecting(true);
     setSelectedId(null);
     setDraft(null);
@@ -1513,6 +1545,15 @@ export function CaptureOverlay({ pinEditor }: { pinEditor?: PinAnnotationTarget 
       if (pinEditorRef.current && busyRef.current) return;
       if (e.key === "Escape") {
         e.preventDefault();
+        if (toolbarDragRef.current) {
+          const prev = toolbarDragRef.current;
+          toolbarDragRef.current = null;
+          setToolbarDragging(false);
+          toolbarSideRef.current = prev.prevSide;
+          setToolbarPos(prev.prevPos);
+          pinLayoutRequest.current.run?.();
+          return;
+        }
         if (text.cancel()) return;
         if (dragRef.current) {
           dragRef.current = null; strokeSamples.current=[]; draftRef.current=null;
@@ -1524,6 +1565,7 @@ export function CaptureOverlay({ pinEditor }: { pinEditor?: PinAnnotationTarget 
         if (toolRef.current) { setTool(null); return; }
         closeCapture(); return;
       }
+      if (target.closest("[data-toolbar-grip]") && (e.key.startsWith("Arrow") || e.key === "Home")) return;
       if (text.editRef.current) return;
       if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&(e.code==="Minus"||e.code==="Equal"||e.code==="NumpadSubtract"||e.code==="NumpadAdd")){
         e.preventDefault();void historyNavigation.current(e.code==="Minus"||e.code==="NumpadSubtract"?1:-1);return;
@@ -1548,6 +1590,7 @@ export function CaptureOverlay({ pinEditor }: { pinEditor?: PinAnnotationTarget 
         const inf=infoRef.current;
         if(!e.repeat&&inf&&imgRef.current?.complete){
           const point=pointerRef.current??{x:vpRef.current.w/2,y:vpRef.current.h/2};
+          setToolbarPos(null);
           setSel(monitorRect(inf.monitors??[],point,inf,vpRef.current));
           setReleasePoint(point);setSelectedId(null);setSelecting(false);
           if(inf.preset)void runPresetActionRef.current?.(inf.preset);
@@ -1703,27 +1746,165 @@ export function CaptureOverlay({ pinEditor }: { pinEditor?: PinAnnotationTarget 
     return ()=>observer.disconnect();
   }, [sel != null, selecting, !!pinEditor]);
 
+  const toolbarDragBounds = useCallback((size: { w: number; h: number }) => {
+    const margin = 8;
+    const dpr = window.devicePixelRatio || 1;
+    const raw = pinEditor?.panelBounds;
+    if (!raw) return { x: 0, y: 0, w: vp.w, h: vp.h, margin };
+    const x = Math.max(0, raw.x / dpr);
+    const y = Math.max(0, raw.y / dpr);
+    const w = Math.max(size.w + margin * 2, Math.min(vp.w, (raw.x + raw.width) / dpr) - x);
+    const h = Math.max(size.h + margin * 2, Math.min(vp.h, (raw.y + raw.height) / dpr) - y);
+    return { x, y, w, h, margin };
+  }, [pinEditor?.panelBounds, vp.w, vp.h]);
+
+  const clampToolbarPos = useCallback((pos: Pt, size: { w: number; h: number }): Pt => {
+    const b = toolbarDragBounds(size);
+    const maxLeft = Math.max(b.x + b.margin, b.x + b.w - size.w - b.margin);
+    const maxTop = Math.max(b.y + b.margin, b.y + b.h - size.h - b.margin);
+    return {
+      x: Math.max(b.x + b.margin, Math.min(pos.x, maxLeft)),
+      y: Math.max(b.y + b.margin, Math.min(pos.y, maxTop)),
+    };
+  }, [toolbarDragBounds]);
+
   const place = (() => {
     if (!sel || selecting) return null;
     // До первого измерения — оценка, чтобы панель успела отрендериться и измериться
     const size = tbSize ?? { w: 700, h: 58 };
-    const dpr=window.devicePixelRatio||1;
-    const raw=pinEditor?.panelBounds;
+    const dpr = window.devicePixelRatio || 1;
+    const raw = pinEditor?.panelBounds;
+    const margin = 8;
+
+    if (toolbarPos) {
+      const clamped = clampToolbarPos(toolbarPos, size);
+      const left = clamped.x;
+      const top = clamped.y;
+      const bounds = raw
+        ? { x: raw.x / dpr, y: raw.y / dpr, w: raw.width / dpr, h: raw.height / dpr }
+        : info
+          ? monitorRect(info.monitors ?? [], { x: left + size.w / 2, y: top + size.h / 2 }, info, vp)
+          : { x: 0, y: 0, ...vp };
+      const optsHeight = optsTool ? optsSize.h + margin : 0;
+      const spaceBelow = bounds.y + bounds.h - margin - (top + size.h);
+      const spaceAbove = top - (bounds.y + margin);
+      const preferred = toolbarSideRef.current;
+      let side: "above" | "below" = preferred;
+      if (optsHeight > 0) {
+        if (preferred === "below" && spaceBelow < optsHeight && (spaceAbove >= optsHeight || spaceAbove > spaceBelow)) {
+          side = "above";
+        } else if (preferred === "above" && spaceAbove < optsHeight && (spaceBelow >= optsHeight || spaceBelow > spaceAbove)) {
+          side = "below";
+        }
+      } else {
+        side = spaceBelow >= 140 || spaceBelow >= spaceAbove ? "below" : "above";
+      }
+      return { left, top, side, right: vp.w - (left + size.w), bottom: top + size.h, bounds };
+    }
+
     const bounds=raw?{x:raw.x/dpr,y:raw.y/dpr,w:raw.width/dpr,h:raw.height/dpr}:
       info?monitorRect(info.monitors??[],releasePoint??{x:sel.x+sel.w/2,y:sel.y+sel.h/2},info,vp):{x:0,y:0,...vp};
-    const margin = 8;
     let left = sel.x + sel.w / 2 - size.w / 2;
     left = Math.max(bounds.x+margin, Math.min(left, bounds.x+bounds.w - size.w - margin));
     const reserve=optsTool?optsSize.h+margin:0;
     const height=size.h+reserve;
     const below=bounds.y+bounds.h-margin-(sel.y+sel.h+margin);
     const above=sel.y-margin-(bounds.y+margin);
-    const side=below>=height?"below":above>=height||above>below?"above":"below";
+    const side: "above" | "below" = below>=height?"below":above>=height||above>below?"above":"below";
     const desired=side==="below"?sel.y+sel.h+margin:sel.y-margin-height;
     const start=Math.max(bounds.y+margin,Math.min(desired,bounds.y+bounds.h-height-margin));
     const top=start+(side==="above"?reserve:0);
     return { left, top, side, right: vp.w - (left + size.w), bottom: top + size.h,bounds };
   })();
+
+  const finishToolbarDrag = useCallback((restore = false) => {
+    const drag = toolbarDragRef.current;
+    if (!drag) return;
+    toolbarDragRef.current = null;
+    setToolbarDragging(false);
+    if (restore) {
+      toolbarSideRef.current = drag.prevSide;
+      setToolbarPos(drag.prevPos);
+    }
+    pinLayoutRequest.current.run?.();
+  }, []);
+
+  useEffect(() => {
+    const onBlur = () => { if (toolbarDragRef.current) finishToolbarDrag(false); };
+    window.addEventListener("blur", onBlur);
+    return () => window.removeEventListener("blur", onBlur);
+  }, [finishToolbarDrag]);
+
+  const onToolbarGripPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || busy) return;
+    const bar = tbRef.current;
+    if (!bar) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setQuickOpen(false);
+    quickHover.cancel();
+    const rect = bar.getBoundingClientRect();
+    const currentSide = place?.side ?? "below";
+    toolbarSideRef.current = currentSide;
+    toolbarDragRef.current = {
+      pointerId: e.pointerId,
+      grabOffset: { x: e.clientX - rect.left, y: e.clientY - rect.top },
+      prevPos: toolbarPosRef.current,
+      prevSide: currentSide,
+    };
+    setToolbarDragging(true);
+    try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+  };
+
+  const onToolbarGripPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = toolbarDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const bar = tbRef.current;
+    const size = bar ? { w: bar.offsetWidth, h: bar.offsetHeight } : (tbSize ?? { w: 700, h: 58 });
+    setToolbarPos(clampToolbarPos({ x: e.clientX - drag.grabOffset.x, y: e.clientY - drag.grabOffset.y }, size));
+  };
+
+  const onToolbarGripPointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = toolbarDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+    finishToolbarDrag(false);
+  };
+
+  const onToolbarGripPointerCancel = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = toolbarDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+    finishToolbarDrag(true);
+  };
+
+  const onToolbarGripLostCapture = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (toolbarDragRef.current?.pointerId === e.pointerId) finishToolbarDrag(false);
+  };
+
+  const onToolbarGripKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (busy || !place) return;
+    if (e.key === "Home") {
+      e.preventDefault();
+      e.stopPropagation();
+      setToolbarPos(null);
+      pinLayoutRequest.current.run?.();
+      return;
+    }
+    if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const step = e.shiftKey ? 40 : 16;
+    const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+    const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+    const bar = tbRef.current;
+    const size = bar ? { w: bar.offsetWidth, h: bar.offsetHeight } : (tbSize ?? { w: 700, h: 58 });
+    toolbarSideRef.current = place.side;
+    setToolbarPos(clampToolbarPos({ x: place.left + dx, y: place.top + dy }, size));
+    pinLayoutRequest.current.run?.();
+  };
 
   const theme = cfg ? resolveUiTheme(normalizeUiTheme(cfg.theme)) : "dark";
 
@@ -1731,9 +1912,25 @@ export function CaptureOverlay({ pinEditor }: { pinEditor?: PinAnnotationTarget 
   const optsRef=useRef<HTMLDivElement>(null);
   const anchorKind=optsTool&&["square","circle","ellipse"].includes(optsTool)?"rect":optsTool;
   const button=anchorKind?tbRef.current?.querySelector<HTMLElement>(`[data-tool-anchor="${anchorKind}"]`):null;
-  const anchor=button?.getBoundingClientRect();
-  const optsPlace=place?{left:Math.max(place.bounds.x+8,Math.min((anchor?anchor.x+anchor.width/2:place.left+30)-optsSize.w/2,place.bounds.x+place.bounds.w-optsSize.w-8)),
-    top:place.side==="below"?place.bottom+8:place.top-optsSize.h-8}:null;
+  const anchorCenterX = place
+    ? button
+      ? place.left + (tbRef.current?.clientLeft ?? 0) + button.offsetLeft + button.offsetWidth / 2
+      : place.left + 30
+    : 0;
+  const optsPlace = place
+    ? (() => {
+        const rawTop = place.side === "below" ? place.bottom + 8 : place.top - optsSize.h - 8;
+        const maxTop = Math.max(place.bounds.y + 8, place.bounds.y + place.bounds.h - optsSize.h - 8);
+        return {
+          left: Math.max(place.bounds.x + 8, Math.min(anchorCenterX - optsSize.w / 2, place.bounds.x + place.bounds.w - optsSize.w - 8)),
+          top: Math.max(place.bounds.y + 8, Math.min(rawTop, maxTop)),
+        };
+      })()
+    : null;
+  const quickAbove = place
+    ? place.bottom + 8 + 140 > place.bounds.y + place.bounds.h &&
+      place.top - place.bounds.y > place.bounds.y + place.bounds.h - place.bottom
+    : false;
   const pinLayoutRequest=useRef({busy:false,again:false,run:null as (()=>void)|null,lastKey:""});
   useEffect(()=>{
     if(!pinEditor||demo||pinEditor.sessionId==null)return;
@@ -1755,15 +1952,17 @@ export function CaptureOverlay({ pinEditor }: { pinEditor?: PinAnnotationTarget 
       const el=optsRef.current,r=el.getBoundingClientRect(),b=place.bounds;
       el.style.right="auto";
       const anchor=anchorKind?tbRef.current?.querySelector<HTMLElement>(`[data-tool-anchor="${anchorKind}"]`)?.getBoundingClientRect():null;
+      const rawTop=place.side==="below"?place.bottom+8:place.top-r.height-8;
+      const maxTop=Math.max(b.y+8,b.y+b.h-r.height-8);
       el.style.left=`${Math.max(b.x+8,Math.min((anchor?anchor.x+anchor.width/2:place.left+30)-r.width/2,b.x+b.w-r.width-8))}px`;
-      el.style.top=`${place.side==="below"?place.bottom+8:place.top-r.height-8}px`;
+      el.style.top=`${Math.max(b.y+8,Math.min(rawTop,maxTop))}px`;
     }
     if(!pinEditor||demo||pinEditor.sessionId==null)return;
     const request=pinLayoutRequest.current;
     let frame=0;
     const flush=()=>{
       if(request.busy){request.again=true;return;}
-      if(dragRef.current||textToolRef.current.gestureRef.current){request.again=true;return;}
+      if(dragRef.current||toolbarDragRef.current||textToolRef.current.gestureRef.current){request.again=true;return;}
       const target=pinEditorRef.current;if(target?.sessionId==null)return;
       const dpr=window.devicePixelRatio||1;
       const rects=[tbRef.current,optsRef.current,...Array.from(rootRef.current?.querySelectorAll<HTMLElement>(".capture__toast,.capture__quick,.capture__text-edit-wrap")??[])]
@@ -1788,7 +1987,7 @@ export function CaptureOverlay({ pinEditor }: { pinEditor?: PinAnnotationTarget 
     const observer=new ResizeObserver(schedule);
     for(const el of [tbRef.current,optsRef.current,...Array.from(rootRef.current?.querySelectorAll<HTMLElement>(".capture__quick,.capture__text-edit-wrap")??[])])if(el)observer.observe(el);
     return()=>{observer.disconnect();cancelAnimationFrame(frame);if(request.run===schedule)request.run=null;};
-  },[!!pinEditor,pinEditor?.revision,place?.left,place?.top,optsTool,optsSize,selectedId,toast?.text,quickOpen,vp,edit?.shape]);
+  },[!!pinEditor,pinEditor?.revision,place?.left,place?.top,place?.bottom,place?.side,optsTool,optsSize,selectedId,toast?.text,quickOpen,vp,edit?.shape]);
   const activeColor = edit?.shape.color ?? selectedShape?.color ?? drawColor;
   const activeOpacity=edit?.shape.opacity??selectedShape?.opacity??drawOpacity;
   const activeFill=selectedShape&&selectedShape.kind!=="text"?(selectedShape.filled??false):drawFill;
@@ -1839,10 +2038,10 @@ export function CaptureOverlay({ pinEditor }: { pinEditor?: PinAnnotationTarget 
   return (
     <div
       ref={rootRef}
-      className={`capture${presented ? " capture--presented" : ""}${pinEditor ? " capture--pin-editor" : ""}`}
+      className={`capture${presented ? " capture--presented" : ""}${pinEditor ? " capture--pin-editor" : ""}${toolbarDragging ? " capture--toolbar-dragging" : ""}`}
       data-capture-image={info?.imageName}
       data-capture-theme={theme}
-      style={{ cursor: tool ? "crosshair" : hoverText ? "move" : undefined }}
+      style={{ cursor: toolbarDragging ? "grabbing" : tool ? "crosshair" : hoverText ? "move" : undefined }}
       onPointerDown={onRootPointerDown}
       onPointerMove={(e) => {
         if(altHeldRef.current!==e.altKey){altHeldRef.current=e.altKey;setAltHeld(e.altKey);}
@@ -2002,7 +2201,24 @@ export function CaptureOverlay({ pinEditor }: { pinEditor?: PinAnnotationTarget 
       {/* Панель инструментов, опции инструмента, меню быстрых мест, тост */}
       <div className="capture__ui">
         {sel && place ? (
-          <div ref={tbRef} className="capture__toolbar" style={{ left: place.left, top: place.top,maxWidth:place.bounds.w-16,flexWrap:"wrap" }}>
+          <div ref={tbRef} className={`capture__toolbar${toolbarDragging ? " is-dragging" : ""}`} style={{ left: place.left, top: place.top,maxWidth:place.bounds.w-16,flexWrap:"wrap" }}>
+            <div
+              className={`capture__toolbar-grip${toolbarDragging ? " is-dragging" : ""}`}
+              data-toolbar-grip=""
+              tabIndex={0}
+              aria-label="Переместить панель"
+              aria-roledescription="ручка перемещения"
+              title="Переместить панель (двойной клик — вернуть на место)"
+              onPointerDown={onToolbarGripPointerDown}
+              onPointerMove={onToolbarGripPointerMove}
+              onPointerUp={onToolbarGripPointerUp}
+              onPointerCancel={onToolbarGripPointerCancel}
+              onLostPointerCapture={onToolbarGripLostCapture}
+              onDoubleClick={(e) => { e.stopPropagation(); setToolbarPos(null); pinLayoutRequest.current.run?.(); }}
+              onKeyDown={onToolbarGripKeyDown}
+            >
+              <IconToolbarGrip />
+            </div>
               {(
                 [
                   { kind: "arrow" as const, label: "Стрелка", title: "Нарисовать стрелку", icon: <IconArrow /> },
@@ -2194,7 +2410,7 @@ export function CaptureOverlay({ pinEditor }: { pinEditor?: PinAnnotationTarget 
         ) : null}
 
         {quickOpen && place ? (
-          <div className="capture__quick" onPointerEnter={quickHover.menuEnter} onPointerLeave={quickHover.leave} style={{ right: place.right, top: place.bottom + 8 }}>
+          <div className="capture__quick" onPointerEnter={quickHover.menuEnter} onPointerLeave={quickHover.leave} style={quickAbove ? { right: place.right, bottom: vp.h - (place.top - 8) } : { right: place.right, top: place.bottom + 8 }}>
             {quickLocs.length > 0 ? (
               quickLocs.map((loc, i) => (
                 <button

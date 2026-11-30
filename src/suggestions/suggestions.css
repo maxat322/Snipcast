@@ -19,16 +19,19 @@ html.suggestions-root[data-app-theme="light"],html.suggestions-root[data-app-the
 [data-app-theme="light"] .text-suggestions [role="option"].is-selected {background:#e3dffc;box-shadow:inset 3px 0 #6b5ce6;}
 [data-app-theme="light"] .text-suggestions__preview {color:#676779;}
 [data-app-theme="light"] .text-suggestions kbd {background:#e1e1eb;color:#45455a;}
-.suggestions-settings {padding-top:14px;margin-top:16px;}
+.suggestions-settings {display:flex;flex-direction:column;gap:18px;padding-top:0;margin-top:0;}
+.suggestions-settings > .settings__option {margin-bottom:0;}
 .suggestions-settings .settings__screenshot-muted {line-height:1.5;}
 .suggestions-settings__details {display:flex;flex-direction:column;gap:20px;}
 .suggestions-settings__details .settings__option {margin-bottom:0;}
+.suggestions-settings__details .settings__option--stack {gap:10px;}
 .suggestions-settings__description {display:flex;flex-direction:column;gap:10px;}
 .suggestions-settings .suggestions-settings__inline {display:grid;grid-template-columns:minmax(0,1fr) minmax(100px,260px);}
 .suggestions-settings .suggestions-settings__inline--count {grid-template-columns:minmax(0,1fr) 72px;}
 .suggestions-settings__inline input[type="text"] {min-width:0;}
 .suggestions-settings textarea {box-sizing:border-box;width:100%;min-height:74px;resize:vertical;font:inherit;background:transparent;color:inherit;border:1px solid #575766;border-radius:6px;padding:8px;}
 .suggestions-settings__error {color:#ed7777;margin:8px 0;}
+.suggestions-settings .suggestions-settings__error {margin:0;font-size:13px;line-height:1.45;}
 .palette__attachment-confirm {align-self:flex-start;background:#6455cf;color:#fff;border:0;border-radius:6px;padding:8px 18px;font:inherit;cursor:pointer;}
 .palette__attachment-confirm:focus-visible {outline:2px solid #a398ff;outline-offset:3px;}
 .text-suggestions--form {display:flex;flex-direction:column;}
@@ -52,3 +55,54 @@ html.suggestions-root[data-app-theme="light"],html.suggestions-root[data-app-the
 [data-app-theme="light"] .text-suggestions__form-actions {border-color:#d8d8e2;}
 [data-app-theme="light"] .text-suggestions__form-actions button:not([type=submit]) {background:#e1e1eb;border-color:#c9c9d5;}
 [data-app-theme="light"] .text-suggestions__attachments {color:#676779;}
+
+.text-suggestions--spell {display:flex;flex-direction:column;}
+.text-suggestions--spell header,.text-suggestions--spell footer {flex-shrink:0;}
+.text-suggestions__spell-list {display:flex;flex-direction:column;flex:1;min-height:0;}
+.text-suggestions .text-suggestions__spell-row[role="option"] {flex-direction:row;align-items:center;justify-content:space-between;height:36px;padding-block:0;padding-inline:12px;gap:10px;transition:background-color 110ms ease-out,transform 100ms ease-out;}
+.text-suggestions .text-suggestions__spell-row[role="option"]:active {transform:scale(0.985);}
+.text-suggestions .text-suggestions__spell-row[role="option"]:focus-visible {outline:2px solid #8277ff;outline-offset:-2px;}
+.text-suggestions__spell-row--dict {border-top:1px solid #33333e;color:#d0d0df;}
+.text-suggestions__spell-word {display:block;flex:1;min-width:0;font-size:13px;font-weight:500;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;}
+.text-suggestions__spell-kbd {flex-shrink:0;font-size:10px;margin-inline-end:0;}
+.text-suggestions__spell-body {display:flex;flex-direction:column;justify-content:center;gap:8px;flex:1;min-height:0;padding-block:8px;padding-inline:12px;}
+.text-suggestions__spell-prompt {margin:0;font-size:12px;line-height:1.35;color:#ececf3;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;}
+.text-suggestions__spell-actions {display:flex;align-items:center;flex-wrap:wrap;gap:8px;}
+.text-suggestions__spell-btn {display:inline-flex;align-items:center;gap:6px;padding-block:6px;padding-inline:10px;border:1px solid #575766;border-radius:6px;background:#292932;color:inherit;font:inherit;font-weight:500;cursor:pointer;transition:background-color 110ms ease-out,border-color 110ms ease-out,transform 100ms ease-out;}
+.text-suggestions__spell-btn:hover {background:#333340;border-color:#6b6b7d;}
+.text-suggestions__spell-btn:active {transform:scale(0.97);}
+.text-suggestions__spell-btn:focus-visible {outline:2px solid #8277ff;outline-offset:1px;}
+.text-suggestions__spell-btn kbd {margin-inline-end:0;font-size:10px;}
+.text-suggestions__spell-btn--primary {background:#6455cf;border-color:#6455cf;color:#fff;}
+.text-suggestions__spell-btn--primary:hover {background:#7364df;border-color:#7364df;}
+.text-suggestions__spell-btn--primary kbd {background:rgba(255,255,255,0.18);color:#fff;}
+[data-app-theme="light"] .text-suggestions__spell-row--dict {border-top-color:#d8d8e2;color:#414158;}
+[data-app-theme="light"] .text-suggestions__spell-prompt {color:#222230;}
+[data-app-theme="light"] .text-suggestions__spell-btn {background:#e8e8ef;border-color:#c9c9d5;color:#222230;}
+[data-app-theme="light"] .text-suggestions__spell-btn:hover {background:#dedee8;border-color:#b4b4c6;}
+[data-app-theme="light"] .text-suggestions__spell-btn--primary {background:#6455cf;border-color:#6455cf;color:#fff;}
+[data-app-theme="light"] .text-suggestions__spell-btn--primary:hover {background:#5849c2;border-color:#5849c2;}
+[data-app-theme="light"] .text-suggestions__spell-btn--primary kbd {background:rgba(255,255,255,0.2);color:#fff;}
+
+.spellcheck-settings {margin-top:0;padding-top:0;}
+.suggestions-settings__details .spellcheck-dict,
+.suggestions-settings__details .spellcheck-freq {gap:8px;}
+.spellcheck-dict__header {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 12px;}
+.spellcheck-dict__title-wrap {display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 8px;}
+.spellcheck-dict__count {font-size:12px;color:#8b8b98;font-variant-numeric:tabular-nums;}
+.spellcheck-dict__io {display:flex;align-items:center;flex-wrap:wrap;gap:8px;}
+.spellcheck-dict__io .settings__ghost {padding-block:6px;padding-inline:10px;font-size:12.5px;line-height:1.25;transition:background-color 110ms ease-out,border-color 110ms ease-out,transform 100ms ease-out;}
+.spellcheck-dict__io .settings__ghost:active:not(:disabled) {transform:scale(0.97);}
+.spellcheck-dict__io .settings__ghost:focus-visible {outline:2px solid #8277ff;outline-offset:1px;}
+[data-app-theme="light"] .spellcheck-dict__count {color:#5a5a68;}
+[data-app-theme="light"] .suggestions-settings__error {color:#c92a2a;}
+[data-app-theme="light"] .suggestions-settings textarea {border-color:#c8c8d4;background:#ffffff;color:#12121a;}
+
+@media (prefers-reduced-motion: reduce) {
+  .text-suggestions .text-suggestions__spell-row[role="option"],
+  .text-suggestions__spell-btn,
+  .spellcheck-dict__io .settings__ghost {transition:none;}
+  .text-suggestions .text-suggestions__spell-row[role="option"]:active,
+  .text-suggestions__spell-btn:active,
+  .spellcheck-dict__io .settings__ghost:active:not(:disabled) {transform:none;}
+}

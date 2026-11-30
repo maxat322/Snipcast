@@ -232,6 +232,7 @@ pub fn validate(cfg: &crate::data::AppConfig) -> Result<(), String> {
             cfg.palette_hotkey_secondary.as_str(),
             cfg.screenshot_hotkey_secondary.as_str(),
             cfg.text_suggestions.toggle_hotkey.as_str(),
+            cfg.spellcheck.toggle_hotkey.as_str(),
         ])
     {
         if let Ok(s) = crate::mouse_hotkeys::parse(h) {

@@ -91,6 +91,8 @@ pub struct AppConfig {
     pub commands: crate::commands::Config,
     #[serde(default)]
     pub text_suggestions: crate::text_suggestions::SuggestionsConfig,
+    #[serde(default)]
+    pub spellcheck: crate::spellcheck::SpellcheckConfig,
     #[serde(default = "default_palette_hotkey")]
     pub palette_hotkey: String,
     #[serde(default)]
@@ -252,6 +254,7 @@ impl Default for AppConfig {
         Self {
             commands: crate::commands::Config::default(),
             text_suggestions: crate::text_suggestions::SuggestionsConfig::default(),
+            spellcheck: crate::spellcheck::SpellcheckConfig::default(),
             palette_hotkey: DEFAULT_PALETTE_HOTKEY.to_string(),
             palette_hotkey_secondary: String::new(),
             autostart: true,
@@ -404,6 +407,26 @@ pub fn snipcast_base_dir() -> PathBuf {
 
 pub fn config_path() -> PathBuf {
     snipcast_base_dir().join("config.json")
+}
+
+pub fn spellcheck_dict_path() -> PathBuf {
+    snipcast_base_dir().join("spellcheck_dict.txt")
+}
+
+pub fn spellcheck_legacy_dict_json_path() -> PathBuf {
+    snipcast_base_dir().join("spellcheck_dict.json")
+}
+
+pub fn spellcheck_replace_path() -> PathBuf {
+    snipcast_base_dir().join("spellcheck_replace.txt")
+}
+
+pub fn spellcheck_freq_ru_path() -> PathBuf {
+    snipcast_base_dir().join("spellcheck_freq_ru.txt")
+}
+
+pub fn spellcheck_freq_en_path() -> PathBuf {
+    snipcast_base_dir().join("spellcheck_freq_en.txt")
 }
 
 pub fn variables_path() -> PathBuf {

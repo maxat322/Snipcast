@@ -1,11 +1,14 @@
 //! Windows input broker. Hooks only enqueue events; COM/search/insertion run on an MTA worker.
 use crate::{
     data::AppConfig,
+    spellcheck::{self, CheckDecision, SessionMemory, SpellPopupView},
+    spellcheck_windows::WinSpellChecker,
     text_suggestions::{self as core, Entry, Hit, Pending, Runtime, Status, View, Word},
 };
 use std::{
+    collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst},
         mpsc::{self, SyncSender},
         OnceLock,
     },
@@ -39,10 +42,18 @@ use windows_sys::Win32::{
 
 pub(crate) const INJECT_TAG: usize = 0x534e4950;
 const LABEL: &str = "text-suggestions";
+const POPUP_NONE: u8 = 0;
+const POPUP_SUGGESTIONS: u8 = 1;
+const POPUP_SPELL_AMBIGUOUS: u8 = 2;
+const POPUP_SPELL_CORRECTED: u8 = 3;
+const POPUP_SPELL_LEARN: u8 = 4;
 static EVENTS: OnceLock<SyncSender<Command>> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
 static VISIBLE: AtomicBool = AtomicBool::new(false);
+static POPUP_MODE: AtomicU8 = AtomicU8::new(POPUP_NONE);
+static SPELL_UNDO_ARMED: AtomicBool = AtomicBool::new(false);
+static SPELL_PUNCT_SPACE_ARMED: AtomicBool = AtomicBool::new(false);
 static FORM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static REPLACING: AtomicBool = AtomicBool::new(false);
 static RESTORING: AtomicBool = AtomicBool::new(false);
@@ -62,6 +73,8 @@ static EAT_UP: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
 
 pub enum Command {
     Configure(AppConfig),
+    SyncDictionary(Vec<String>),
+    SyncReplace(HashMap<String, String>),
     Reset,
     Recover,
     Key {
@@ -98,6 +111,8 @@ pub fn send(app: &tauri::AppHandle, cmd: Command) {
         if tx.try_send(cmd).is_err() {
             LOST.store(true, SeqCst);
             READY.store(false, SeqCst);
+            SPELL_UNDO_ARMED.store(false, SeqCst);
+            SPELL_PUNCT_SPACE_ARMED.store(false, SeqCst);
         }
     }
 }
@@ -105,6 +120,8 @@ fn enqueue(cmd: Command) {
     if EVENTS.get().is_some_and(|tx| tx.try_send(cmd).is_err()) {
         LOST.store(true, SeqCst);
         READY.store(false, SeqCst);
+        SPELL_UNDO_ARMED.store(false, SeqCst);
+        SPELL_PUNCT_SPACE_ARMED.store(false, SeqCst);
     }
 }
 fn focus() -> (usize, usize, u32) {
@@ -142,13 +159,67 @@ fn consume_visible_key(
         && matches!(vk, 13 | 27 | 0x26 | 0x28)
         && (ready || (vk == VK_RETURN as usize && visible))
 }
+fn should_ignore_hook_key(vk: usize) -> bool {
+    vk == VK_SNAPSHOT as usize
+}
+fn consume_hook_key(
+    vk: usize,
+    up: bool,
+    modifier: bool,
+    mods: u32,
+    ready: bool,
+    visible: bool,
+    popup_mode: u8,
+    spell_undo_armed: bool,
+) -> bool {
+    if up || modifier || should_ignore_hook_key(vk) {
+        return false;
+    }
+    if spell_undo_armed && mods == 0 && vk == VK_BACK as usize {
+        return true;
+    }
+    match popup_mode {
+        POPUP_SUGGESTIONS => consume_visible_key(vk, up, modifier, mods, ready, visible),
+        POPUP_SPELL_AMBIGUOUS => {
+            visible
+                && ready
+                && ((mods == 0 && matches!(vk, 13 | 27 | 0x26 | 0x28))
+                    || (mods == 4 && matches!(vk, 0x31..=0x33 | 0x44)))
+        }
+        POPUP_SPELL_CORRECTED => {
+            visible
+                && ((mods == 0 && vk == VK_BACK as usize)
+                    || (ready && ((mods == 4 && vk == 0x44) || (mods == 0 && vk == 27))))
+        }
+        POPUP_SPELL_LEARN => {
+            visible && ready && ((mods == 4 && vk == 0x44) || (mods == 0 && matches!(vk, 13 | 27)))
+        }
+        _ => false,
+    }
+}
+fn should_absorb_hook_punct_space(
+    vk: usize,
+    up: bool,
+    modifier: bool,
+    mods: u32,
+    consumed: bool,
+    same_target: bool,
+    punct_space_armed: bool,
+) -> bool {
+    !up && !modifier
+        && !consumed
+        && same_target
+        && vk == VK_SPACE as usize
+        && mods == 0
+        && punct_space_armed
+}
 unsafe extern "system" fn keyboard(code: i32, message: usize, param: isize) -> isize {
     if code < 0 {
         return CallNextHookEx(std::ptr::null_mut(), code, message, param);
     }
     let e = &*(param as *const KBDLLHOOKSTRUCT);
     let vk = e.vkCode as usize;
-    if vk >= 256 || e.dwExtraInfo == INJECT_TAG {
+    if vk >= 256 || e.dwExtraInfo == INJECT_TAG || should_ignore_hook_key(vk) {
         return CallNextHookEx(std::ptr::null_mut(), code, message, param);
     }
     let qa_input = {
@@ -164,11 +235,15 @@ unsafe extern "system" fn keyboard(code: i32, message: usize, param: isize) -> i
     #[cfg(feature = "inline-qa")]
     if QA_INPUT.load(SeqCst) && !qa_input && e.flags & LLKHF_INJECTED == 0 {
         READY.store(false, SeqCst);
+        SPELL_UNDO_ARMED.store(false, SeqCst);
+        SPELL_PUNCT_SPACE_ARMED.store(false, SeqCst);
         enqueue(Command::Reset);
         return CallNextHookEx(std::ptr::null_mut(), code, message, param);
     }
     if e.flags & LLKHF_INJECTED != 0 && !qa_input {
         READY.store(false, SeqCst);
+        SPELL_UNDO_ARMED.store(false, SeqCst);
+        SPELL_PUNCT_SPACE_ARMED.store(false, SeqCst);
         INPUT_SEQ.fetch_add(1, SeqCst);
         let recover = {
             #[cfg(feature = "inline-qa")]
@@ -208,17 +283,35 @@ unsafe extern "system" fn keyboard(code: i32, message: usize, param: isize) -> i
     }
     let modifier = matches!(vk,0x10..=0x12|0xa0..=0xa5|0x5b|0x5c);
     let m = mods() | if e.flags & LLKHF_ALTDOWN != 0 { 4 } else { 0 };
-    let consume = consume_visible_key(
+    let same_target = TARGET_HWND.load(SeqCst) == hwnd && TARGET_FOCUS.load(SeqCst) == child;
+    let consume = same_target
+        && consume_hook_key(
+            vk,
+            up,
+            modifier,
+            m,
+            READY.load(SeqCst),
+            VISIBLE.load(SeqCst),
+            POPUP_MODE.load(SeqCst),
+            SPELL_UNDO_ARMED.load(SeqCst),
+        );
+    let absorb_punct_space = should_absorb_hook_punct_space(
         vk,
         up,
         modifier,
         m,
-        READY.load(SeqCst),
-        VISIBLE.load(SeqCst),
-    ) && TARGET_HWND.load(SeqCst) == hwnd
-        && TARGET_FOCUS.load(SeqCst) == child;
+        consume,
+        same_target,
+        SPELL_PUNCT_SPACE_ARMED.load(SeqCst),
+    ) && SPELL_PUNCT_SPACE_ARMED.swap(false, SeqCst);
     let seq = if (!up && !modifier) || (modifier && REPLACING.load(SeqCst)) {
-        READY.store(false, SeqCst);
+        if !absorb_punct_space {
+            READY.store(false, SeqCst);
+            if !up && !modifier {
+                SPELL_UNDO_ARMED.store(false, SeqCst);
+                SPELL_PUNCT_SPACE_ARMED.store(false, SeqCst);
+            }
+        }
         INPUT_SEQ.fetch_add(1, SeqCst) + 1
     } else {
         INPUT_SEQ.load(SeqCst)
@@ -253,6 +346,8 @@ unsafe extern "system" fn mouse(code: i32, message: usize, param: isize) -> isiz
         let root = GetAncestor(hit, GA_ROOT);
         if root as usize != POPUP.load(SeqCst) {
             READY.store(false, SeqCst);
+            SPELL_UNDO_ARMED.store(false, SeqCst);
+            SPELL_PUNCT_SPACE_ARMED.store(false, SeqCst);
             INPUT_SEQ.fetch_add(1, SeqCst);
             enqueue(Command::Reset);
         }
@@ -283,6 +378,8 @@ unsafe extern "system" fn window_event(
             return;
         }
         READY.store(false, SeqCst);
+        SPELL_UNDO_ARMED.store(false, SeqCst);
+        SPELL_PUNCT_SPACE_ARMED.store(false, SeqCst);
         INPUT_SEQ.fetch_add(1, SeqCst);
         enqueue(Command::Reset);
     }
@@ -780,6 +877,7 @@ unsafe fn edit_snapshot(hwnd: usize) -> Option<(u32, String, u32)> {
 struct Target {
     hwnd: usize,
     focus: usize,
+    process_name: String,
     el: Option<IUIAutomationElement>,
     caret: Option<IUIAutomationTextRange>,
     native: Option<NativeText>,
@@ -787,6 +885,17 @@ struct Target {
     anchor: Option<Rect>,
     field: Option<Rect>,
     terminal: bool,
+}
+fn is_suggestions_excluded(process_name: &str, cfg: &AppConfig) -> bool {
+    cfg.text_suggestions.excluded_apps.iter().any(|x| {
+        x.trim()
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("")
+            .to_lowercase()
+            .trim_end_matches(".exe")
+            == process_name.trim_end_matches(".exe")
+    })
 }
 fn max_continuous_field(name: &str, class: &str, window: bool, edit: bool) -> bool {
     name == "max.exe"
@@ -866,23 +975,12 @@ fn form_bounds(
     )
 }
 impl Target {
-    unsafe fn inspect(uia: &IUIAutomation, cfg: &AppConfig) -> Result<Self, String> {
+    unsafe fn inspect(uia: &IUIAutomation) -> Result<Self, String> {
         let (hwnd, child, pid) = focus();
         if hwnd == 0 || pid == std::process::id() {
             return Err(String::new());
         }
         let name = process_name(pid).ok_or("Не удалось определить приложение")?;
-        if cfg.text_suggestions.excluded_apps.iter().any(|x| {
-            x.trim()
-                .rsplit(['\\', '/'])
-                .next()
-                .unwrap_or("")
-                .to_lowercase()
-                .trim_end_matches(".exe")
-                == name.trim_end_matches(".exe")
-        }) {
-            return Err("Приложение в исключениях".into());
-        }
         let own = integrity(std::process::id()).unwrap_or(0);
         let target = integrity(pid).ok_or("Недоступны права целевого окна")?;
         if target > own {
@@ -984,6 +1082,7 @@ impl Target {
         Ok(Self {
             hwnd,
             focus: child,
+            process_name: name,
             el: if native.is_some() { None } else { el },
             caret: if native.is_some() { None } else { caret },
             native,
@@ -992,6 +1091,13 @@ impl Target {
             field,
             terminal,
         })
+    }
+    unsafe fn inspect_for_suggestions(uia: &IUIAutomation, cfg: &AppConfig) -> Result<Self, String> {
+        let target = Self::inspect(uia)?;
+        if is_suggestions_excluded(&target.process_name, cfg) {
+            return Err("Приложение в исключениях".into());
+        }
+        Ok(target)
     }
     unsafe fn same_field(&self, other: &Self, uia: &IUIAutomation) -> bool {
         self.hwnd == other.hwnd
@@ -1083,6 +1189,631 @@ fn place(
     )
 }
 
+#[derive(Default, Debug, Clone)]
+struct SpellWord {
+    text: String,
+    tainted: bool,
+    raw_len: usize,
+}
+fn key_boundary_delimiter(vk: u32, mods: u32) -> Option<char> {
+    if vk == 0x20 {
+        Some(' ')
+    } else if vk == 13 && mods == 0 {
+        Some('\r')
+    } else {
+        None
+    }
+}
+
+impl SpellWord {
+    fn reset(&mut self) {
+        self.text.clear();
+        self.tainted = false;
+        self.raw_len = 0;
+    }
+    fn feed_typed_char(
+        &mut self,
+        c: char,
+        suggestions_trigger: &str,
+        cfg: &spellcheck::SpellcheckConfig,
+    ) -> Option<String> {
+        if !suggestions_trigger.is_empty()
+            && suggestions_trigger.contains(c)
+            && (self.raw_len == 0 || self.tainted)
+        {
+            self.push_char(c, suggestions_trigger);
+            return None;
+        }
+        if spellcheck::is_trigger_char(c, cfg) {
+            return self.take_word();
+        }
+        self.push_char(c, suggestions_trigger);
+        None
+    }
+    fn push_char(&mut self, c: char, suggestions_trigger: &str) {
+        if c.is_whitespace() || c.is_control() {
+            self.reset();
+            return;
+        }
+        if self.raw_len == 0
+            && !self.tainted
+            && matches!(c, '(' | '[' | '{' | '"' | '«' | '„' | '“' | '—' | '–' | '…')
+        {
+            return;
+        }
+        if matches!(c, ')' | ']' | '}' | '"' | '»' | '”') {
+            self.reset();
+            return;
+        }
+        let is_trigger_sym = !suggestions_trigger.is_empty() && suggestions_trigger.contains(c);
+        let is_word_char = c.is_alphabetic() || matches!(c, '-' | '\'' | '’');
+        self.raw_len = self.raw_len.saturating_add(1);
+        if self.tainted || is_trigger_sym || !is_word_char || self.raw_len > 64 {
+            self.tainted = true;
+            self.text.clear();
+            return;
+        }
+        self.text.push(c);
+    }
+    fn backspace(&mut self) {
+        if self.raw_len == 0 {
+            return;
+        }
+        self.raw_len -= 1;
+        if self.raw_len == 0 {
+            self.reset();
+        } else if !self.tainted {
+            self.text.pop();
+        }
+    }
+    fn take_word(&mut self) -> Option<String> {
+        let out = if !self.tainted && !self.text.is_empty() {
+            Some(std::mem::take(&mut self.text))
+        } else {
+            None
+        };
+        self.reset();
+        out
+    }
+}
+
+fn is_bare_punctuation_delimiter(d: &str) -> bool {
+    let mut chars = d.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some('.' | ',' | '!' | '?' | ';' | ':'), None)
+    )
+}
+
+#[derive(Clone)]
+struct LastCorrection {
+    original: String,
+    corrected: String,
+    delimiter: String,
+    hwnd: usize,
+    focus: usize,
+    seq_after: u64,
+    at: Instant,
+}
+impl LastCorrection {
+    fn try_absorb_trailing_space(
+        &mut self,
+        hwnd: usize,
+        focus: usize,
+        seq: u64,
+        now: Instant,
+    ) -> bool {
+        if self.hwnd == hwnd
+            && self.focus == focus
+            && now.saturating_duration_since(self.at) < Duration::from_secs(10)
+            && is_bare_punctuation_delimiter(&self.delimiter)
+        {
+            self.delimiter.push(' ');
+            self.seq_after = seq;
+            self.at = now;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PendingSpell {
+    original: String,
+    delimiter: String,
+    candidates: Vec<String>,
+    selected: usize,
+    hwnd: usize,
+    focus: usize,
+    seq: u64,
+    target: Target,
+}
+impl PendingSpell {
+    fn try_absorb_trailing_space(&mut self, hwnd: usize, focus: usize, seq: u64) -> bool {
+        if self.hwnd == hwnd
+            && self.focus == focus
+            && is_bare_punctuation_delimiter(&self.delimiter)
+        {
+            self.delimiter.push(' ');
+            self.seq = seq;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Clone)]
+struct DeferredPunctSpell {
+    word: String,
+    delimiter: String,
+    hwnd: usize,
+    focus: usize,
+    seq: u64,
+}
+
+fn prefix_ends_with_word_delimiter(prefix: &str, word: &str, delimiter: &str) -> bool {
+    if word.is_empty() || delimiter.is_empty() {
+        return false;
+    }
+    if delimiter == "\r" || delimiter == "\n" {
+        let stripped = prefix
+            .strip_suffix("\r\n")
+            .or_else(|| prefix.strip_suffix('\n'))
+            .or_else(|| prefix.strip_suffix('\r'));
+        stripped.is_some_and(|s| s.ends_with(word))
+    } else {
+        prefix
+            .strip_suffix(delimiter)
+            .is_some_and(|s| s.ends_with(word))
+    }
+}
+
+fn vk_scan_input(vk: u16, scan: u16, extended: bool, up: bool) -> INPUT {
+    let mut flags = 0u32;
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: INJECT_TAG,
+            },
+        },
+    }
+}
+
+unsafe fn target_keyboard_layout(hwnd: usize, child: usize) -> HKL {
+    let tid = if child != 0 {
+        let child_tid = GetWindowThreadProcessId(child as HWND, std::ptr::null_mut());
+        if child_tid != 0 {
+            child_tid
+        } else {
+            GetWindowThreadProcessId(hwnd as HWND, std::ptr::null_mut())
+        }
+    } else {
+        GetWindowThreadProcessId(hwnd as HWND, std::ptr::null_mut())
+    };
+    GetKeyboardLayout(tid)
+}
+
+unsafe fn vk_scan_for_layout(vk: u16, layout: HKL) -> (u16, bool) {
+    let raw = if !layout.is_null() {
+        MapVirtualKeyExW(vk as u32, MAPVK_VK_TO_VSC_EX, layout)
+    } else {
+        MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC_EX)
+    };
+    let prefix = (raw >> 8) & 0xFF;
+    let extended = prefix == 0xE0 || prefix == 0xE1;
+    let scan = (raw & 0xFF) as u16;
+    if scan != 0 {
+        return (scan, extended);
+    }
+    match vk {
+        VK_BACK => (0x0E, false),
+        VK_RETURN => (0x1C, false),
+        VK_SPACE => (0x39, false),
+        VK_LSHIFT => (0x2A, false),
+        _ => (0, false),
+    }
+}
+
+/// Maps a BMP character to a physical virtual key + scan code + Shift state on `layout`,
+/// verified via `ToUnicodeEx` (with `uFlags = 4` so dead-key state is untouched).
+/// Avoids `KEYEVENTF_UNICODE` / `VK_PACKET`, whose UTF-16 `wScan` low bytes collide with
+/// PC Set 1 hardware scan codes (e.g. Cyrillic `в`=0x0432->0x32=`m`, `а`=0x0430->0x30=`b`,
+/// ` `=0x0020->0x20=`d`) in Chromium/Electron, Qt, and hooked input pipelines.
+unsafe fn map_char_to_layout_vk(
+    ch: char,
+    layout: HKL,
+    caps_lock: bool,
+) -> Option<(u16, u16, bool, bool)> {
+    if layout.is_null() {
+        return None;
+    }
+    let code = u16::try_from(ch as u32).ok()?;
+    let packed = VkKeyScanExW(code, layout);
+    if packed == -1 {
+        return None;
+    }
+    let vk = (packed as u16) & 0xFF;
+    let mods = ((packed as u16) >> 8) & 0xFF;
+    // Never synthesize Ctrl/Alt/AltGr combos for text; only bare key or Shift+key.
+    if vk == 0 || (mods & !1) != 0 {
+        return None;
+    }
+    let base_shift = (mods & 1) != 0;
+    let (scan, extended) = vk_scan_for_layout(vk, layout);
+    if scan == 0 {
+        return None;
+    }
+    // Under CapsLock, alphabetic keys (including Cyrillic letters on VK_OEM_* keys)
+    // invert Shift while punctuation does not; try inverted Shift first, then base Shift.
+    let shift_candidates: &[bool] = if caps_lock {
+        &[!base_shift, base_shift]
+    } else {
+        &[base_shift]
+    };
+    for &need_shift in shift_candidates {
+        let mut state = [0u8; 256];
+        if caps_lock {
+            state[VK_CAPITAL as usize] = 0x01;
+        }
+        if need_shift {
+            state[VK_SHIFT as usize] = 0x80;
+            state[VK_LSHIFT as usize] = 0x80;
+        }
+        let mut buf = [0u16; 8];
+        let n = ToUnicodeEx(
+            vk as u32,
+            scan as u32,
+            state.as_ptr(),
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+            4,
+            layout,
+        );
+        if n == 1 && buf[0] == code {
+            return Some((vk, scan, extended, need_shift));
+        }
+    }
+    None
+}
+
+fn unicode_inputs(text: &str) -> Vec<INPUT> {
+    let mut out = Vec::with_capacity(text.encode_utf16().count() * 2);
+    for unit in text.encode_utf16() {
+        out.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE,
+                    time: 0,
+                    dwExtraInfo: INJECT_TAG,
+                },
+            },
+        });
+        out.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: INJECT_TAG,
+                },
+            },
+        });
+    }
+    out
+}
+
+struct SpellReplacePlan {
+    backspaces: Vec<INPUT>,
+    text_inputs: Vec<INPUT>,
+    step_lens: Vec<u8>,
+    uses_unicode_fallback: bool,
+    uses_shift: bool,
+}
+
+unsafe fn build_spell_replace_plan(
+    old_word: &str,
+    new_word: &str,
+    delimiter: &str,
+    layout: HKL,
+    caps_lock: bool,
+) -> SpellReplacePlan {
+    let delimiter_chars = delimiter.chars().count();
+    let backspaces_count = old_word.chars().count() + delimiter_chars;
+    let (bs_scan, bs_ext) = vk_scan_for_layout(VK_BACK, layout);
+    let (ret_scan, ret_ext) = vk_scan_for_layout(VK_RETURN, layout);
+    let (sp_scan, sp_ext) = vk_scan_for_layout(VK_SPACE, layout);
+    let (shift_scan, shift_ext) = vk_scan_for_layout(VK_LSHIFT, layout);
+
+    let mut backspaces = Vec::with_capacity(backspaces_count * 2);
+    for _ in 0..backspaces_count {
+        backspaces.push(vk_scan_input(VK_BACK, bs_scan, bs_ext, false));
+        backspaces.push(vk_scan_input(VK_BACK, bs_scan, bs_ext, true));
+    }
+
+    let mut text_inputs = Vec::with_capacity((new_word.chars().count() + delimiter_chars) * 4);
+    let mut step_lens = Vec::with_capacity(new_word.chars().count() + delimiter_chars);
+    let mut uses_unicode_fallback = false;
+    let mut uses_shift = false;
+
+    let mut push_char = |ch: char| {
+        let start = text_inputs.len();
+        if ch == '\r' || ch == '\n' {
+            text_inputs.push(vk_scan_input(VK_RETURN, ret_scan, ret_ext, false));
+            text_inputs.push(vk_scan_input(VK_RETURN, ret_scan, ret_ext, true));
+        } else if ch == ' ' {
+            text_inputs.push(vk_scan_input(VK_SPACE, sp_scan, sp_ext, false));
+            text_inputs.push(vk_scan_input(VK_SPACE, sp_scan, sp_ext, true));
+        } else if let Some((vk, scan, ext, need_shift)) =
+            map_char_to_layout_vk(ch, layout, caps_lock)
+        {
+            if need_shift {
+                uses_shift = true;
+                text_inputs.push(vk_scan_input(VK_LSHIFT, shift_scan, shift_ext, false));
+            }
+            text_inputs.push(vk_scan_input(vk, scan, ext, false));
+            text_inputs.push(vk_scan_input(vk, scan, ext, true));
+            if need_shift {
+                text_inputs.push(vk_scan_input(VK_LSHIFT, shift_scan, shift_ext, true));
+            }
+        } else {
+            uses_unicode_fallback = true;
+            let mut buf = [0u8; 4];
+            text_inputs.extend(unicode_inputs(ch.encode_utf8(&mut buf)));
+        }
+        step_lens.push((text_inputs.len() - start) as u8);
+    };
+
+    for ch in new_word.chars() {
+        push_char(ch);
+    }
+    for ch in delimiter.chars() {
+        push_char(ch);
+    }
+
+    SpellReplacePlan {
+        backspaces,
+        text_inputs,
+        step_lens,
+        uses_unicode_fallback,
+        uses_shift,
+    }
+}
+
+fn spell_popup_height_css(view: &SpellPopupView) -> i32 {
+    match view.mode.as_str() {
+        "ambiguous" => {
+            let rows = view.candidates.len().min(3) as i32 + 1;
+            60 + rows * 36
+        }
+        "corrected" => 110,
+        "learn" => 134,
+        _ => 110,
+    }
+}
+
+unsafe fn any_ctrl_or_win_down() -> bool {
+    [VK_CONTROL, VK_LCONTROL, VK_RCONTROL, VK_LWIN, VK_RWIN]
+        .iter()
+        .any(|v| GetAsyncKeyState(*v as i32) < 0)
+}
+
+unsafe fn any_alt_down() -> bool {
+    [VK_MENU, VK_LMENU, VK_RMENU]
+        .iter()
+        .any(|v| GetAsyncKeyState(*v as i32) < 0)
+}
+
+unsafe fn any_shift_down() -> bool {
+    [VK_SHIFT, VK_LSHIFT, VK_RSHIFT]
+        .iter()
+        .any(|v| GetAsyncKeyState(*v as i32) < 0)
+}
+
+unsafe fn any_modifier_down() -> bool {
+    any_ctrl_or_win_down() || any_alt_down() || any_shift_down()
+}
+
+unsafe fn suppress_alt_menu() {
+    if any_alt_down() {
+        // Suppress Win32/Chromium menu bar activation on Alt release after consuming Alt+1..3 / Alt+D.
+        let _ = inject(&[key_input(0xE8, false), key_input(0xE8, true)]);
+    }
+}
+
+unsafe fn replay_backspace(hwnd: usize, child: usize) {
+    let layout = target_keyboard_layout(hwnd, child);
+    let (scan, ext) = vk_scan_for_layout(VK_BACK, layout);
+    let _ = inject(&[
+        vk_scan_input(VK_BACK, scan, ext, false),
+        vk_scan_input(VK_BACK, scan, ext, true),
+    ]);
+}
+
+unsafe fn wait_for_modifiers_released(
+    hwnd: usize,
+    child: usize,
+    seq: u64,
+    allow_wait_alt: bool,
+) -> bool {
+    let timeout = if allow_wait_alt {
+        Duration::from_millis(1200)
+    } else {
+        Duration::from_millis(300)
+    };
+    let deadline = Instant::now() + timeout;
+    let mut saw_modifier = allow_wait_alt;
+    loop {
+        if INPUT_SEQ.load(SeqCst) != seq {
+            return false;
+        }
+        let (cur_hwnd, cur_focus, _) = focus();
+        if cur_hwnd != hwnd || cur_focus != child {
+            return false;
+        }
+        let ctrl_win = any_ctrl_or_win_down();
+        let alt = any_alt_down();
+        let shift = any_shift_down();
+        if alt || shift {
+            saw_modifier = true;
+        }
+        if ctrl_win || (alt && !allow_wait_alt) {
+            return false;
+        }
+        if !ctrl_win && !alt && !shift {
+            if saw_modifier {
+                // Allow target window (especially Chromium/Electron) to process WM_SYSKEYUP/WM_KEYUP
+                // and clear Alt/Shift state before injecting Backspace or shifted keys (avoids Alt+Shift layout toggle).
+                std::thread::sleep(Duration::from_millis(25));
+                if INPUT_SEQ.load(SeqCst) != seq {
+                    return false;
+                }
+                let (cur_hwnd, cur_focus, _) = focus();
+                if cur_hwnd != hwnd || cur_focus != child || any_modifier_down() {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+}
+
+unsafe fn inject_spell_replacement(
+    hwnd: usize,
+    child: usize,
+    expected_seq: u64,
+    old_word: &str,
+    new_word: &str,
+    delimiter: &str,
+) -> Result<(), String> {
+    let layout = target_keyboard_layout(hwnd, child);
+    let plan = build_spell_replace_plan(
+        old_word,
+        new_word,
+        delimiter,
+        layout,
+        CAPS.load(SeqCst),
+    );
+    let _replacing = ReplacingGuard::new();
+    if INPUT_SEQ.load(SeqCst) != expected_seq {
+        return Err("Ввод изменился перед заменой".into());
+    }
+    let (cur_hwnd, cur_focus, _) = focus();
+    if cur_hwnd != hwnd || cur_focus != child {
+        return Err("Целевое окно изменилось перед заменой".into());
+    }
+    if any_modifier_down() {
+        return Err("Модификаторы удерживаются перед заменой".into());
+    }
+    // Phase 1: Delete the original word + trailing delimiter first.
+    inject(&plan.backspaces)?;
+    // Give Chromium/Electron/rich editors a brief settle tick to finish deletion
+    // before replacement characters arrive.
+    std::thread::sleep(Duration::from_millis(12));
+    let (cur_hwnd, cur_focus, _) = focus();
+    if cur_hwnd != hwnd || cur_focus != child {
+        return Err("Целевое окно изменилось во время замены".into());
+    }
+    // Phase 2: Inject replacement word + delimiter.
+    let send_res = if plan.uses_unicode_fallback && plan.text_inputs.len() > 8 {
+        let mut offset = 0usize;
+        let mut res = Ok(());
+        let mut step_idx = 0usize;
+        while step_idx < plan.step_lens.len() {
+            let chunk_start = offset;
+            let mut chunk_len = 0usize;
+            while step_idx < plan.step_lens.len() {
+                let len = plan.step_lens[step_idx] as usize;
+                if chunk_len > 0 && chunk_len + len > 8 {
+                    break;
+                }
+                chunk_len += len;
+                offset += len;
+                step_idx += 1;
+            }
+            res = inject(&plan.text_inputs[chunk_start..chunk_start + chunk_len]);
+            if res.is_err() {
+                break;
+            }
+            if step_idx < plan.step_lens.len() {
+                std::thread::yield_now();
+            }
+        }
+        res
+    } else {
+        inject(&plan.text_inputs)
+    };
+    if send_res.is_err() && plan.uses_shift {
+        let (shift_scan, shift_ext) = vk_scan_for_layout(VK_LSHIFT, layout);
+        let _ = inject(&[vk_scan_input(VK_LSHIFT, shift_scan, shift_ext, true)]);
+    }
+    send_res
+}
+
+unsafe fn verify_spell_target(
+    uia: &IUIAutomation,
+    hwnd: usize,
+    child: usize,
+    seq: u64,
+    word: &str,
+    delimiter: &str,
+    wait_for_delimiter: bool,
+) -> Option<Target> {
+    let deadline = Instant::now()
+        + if wait_for_delimiter {
+            Duration::from_millis(55)
+        } else {
+            Duration::from_millis(0)
+        };
+    loop {
+        if INPUT_SEQ.load(SeqCst) != seq {
+            return None;
+        }
+        let (cur_hwnd, cur_focus, _) = focus();
+        if cur_hwnd != hwnd || cur_focus != child {
+            return None;
+        }
+        let Ok(target) = Target::inspect(uia) else {
+            return None;
+        };
+        if target.hwnd != hwnd || target.focus != child {
+            return None;
+        }
+        if let Some((prefix, _)) = target.prefix() {
+            if prefix_ends_with_word_delimiter(&prefix, word, delimiter) {
+                return Some(target);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        } else {
+            return core::backspace_safe(word).then_some(target);
+        }
+    }
+}
+
 struct Controller {
     app: tauri::AppHandle,
     cfg: AppConfig,
@@ -1090,6 +1821,17 @@ struct Controller {
     index: Vec<Entry>,
     vars: serde_json::Map<String, serde_json::Value>,
     word: Word,
+    spell_word: SpellWord,
+    spell_checker: Option<WinSpellChecker>,
+    spell_init_failed: bool,
+    spell_dict_words: HashSet<String>,
+    spell_replace_rules: HashMap<String, String>,
+    spell_session: SessionMemory,
+    last_correction: Option<LastCorrection>,
+    pending_spell: Option<PendingSpell>,
+    deferred_punct_spell: Option<DeferredPunctSpell>,
+    learn_word: Option<(String, Target, u64)>,
+    spell_popup_deadline: Option<Instant>,
     target: Option<Target>,
     hits: Vec<usize>,
     selected: usize,
@@ -1105,6 +1847,23 @@ struct Controller {
     pending_epoch: u64,
     popup_position: Option<(i32, i32, String, f64)>,
     last_files: Vec<(std::path::PathBuf, u64, u128)>,
+}
+fn hide_popup_hwnd_async(hwnd: HWND) {
+    if !hwnd.is_null() {
+        unsafe {
+            // Never call synchronous cross-thread ShowWindow from the MTA worker:
+            // ShowWindow sends WM_SHOWWINDOW/WM_WINDOWPOSCHANGING synchronously to the
+            // Tauri UI thread and can deadlock during setup() or UI modal work.
+            ShowWindowAsync(hwnd, SW_HIDE);
+        }
+    }
+}
+fn show_popup_hwnd_noactivate_async(hwnd: HWND) {
+    if !hwnd.is_null() {
+        unsafe {
+            ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
 }
 impl Controller {
     unsafe fn resize_form(&mut self, height_css: i32) {
@@ -1150,12 +1909,65 @@ impl Controller {
         *rt.status.lock().unwrap() = status.clone();
         let _ = self.app.emit("snipcast://suggestions-status", status);
     }
-    fn hide(&mut self) {
+    fn spell_status(&self, message: String) {
+        let rt = self.app.state::<Runtime>();
+        let message = if message.is_empty() {
+            rt.spell_hotkey_error
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_default()
+        } else {
+            message
+        };
+        let status = Status {
+            supported: true,
+            enabled: self.cfg.spellcheck.enabled,
+            message,
+        };
+        *rt.spell_status.lock().unwrap() = status.clone();
+        let _ = self.app.emit("snipcast://spellcheck-status", status);
+    }
+    fn spell_popup_active(&self) -> bool {
+        matches!(
+            POPUP_MODE.load(SeqCst),
+            POPUP_SPELL_AMBIGUOUS | POPUP_SPELL_CORRECTED | POPUP_SPELL_LEARN
+        )
+    }
+    fn sync_punct_space_arm(&self) {
+        let armed = self
+            .pending_spell
+            .as_ref()
+            .is_some_and(|p| is_bare_punctuation_delimiter(&p.delimiter))
+            || self
+                .last_correction
+                .as_ref()
+                .is_some_and(|lc| is_bare_punctuation_delimiter(&lc.delimiter));
+        SPELL_PUNCT_SPACE_ARMED.store(armed, SeqCst);
+    }
+    fn clear_spell_undo(&mut self) {
+        self.last_correction = None;
+        SPELL_UNDO_ARMED.store(false, SeqCst);
+        self.sync_punct_space_arm();
+    }
+    fn hide_native_popup(&self) {
+        hide_popup_hwnd_async(POPUP.load(SeqCst) as HWND);
+        if let Some(w) = self.app.get_webview_window(LABEL) {
+            let _ = w.hide();
+            let _ = w.set_focusable(false);
+        }
+    }
+    fn hide_spell_popup_keep_undo(&mut self) {
+        self.hide_native_popup();
         READY.store(false, SeqCst);
         VISIBLE.store(false, SeqCst);
+        POPUP_MODE.store(POPUP_NONE, SeqCst);
         self.popup_position = None;
-        FORM_ACTIVE.store(false, SeqCst);
-        self.hits.clear();
+        self.pending_spell = None;
+        self.deferred_punct_spell = None;
+        self.learn_word = None;
+        self.spell_popup_deadline = None;
+        self.sync_punct_space_arm();
         self.session += 1;
         let view = View {
             ready: false,
@@ -1164,13 +1976,34 @@ impl Controller {
         };
         *self.app.state::<Runtime>().view.lock().unwrap() = view.clone();
         let _ = self.app.emit_to(LABEL, "snipcast://suggestions-view", view);
-        if let Some(w) = self.app.get_webview_window(LABEL) {
-            let _ = w.hide();
-            let _ = w.set_focusable(false);
-        }
+    }
+    fn hide(&mut self) {
+        self.hide_native_popup();
+        READY.store(false, SeqCst);
+        VISIBLE.store(false, SeqCst);
+        POPUP_MODE.store(POPUP_NONE, SeqCst);
+        self.popup_position = None;
+        FORM_ACTIVE.store(false, SeqCst);
+        self.hits.clear();
+        self.pending_spell = None;
+        self.deferred_punct_spell = None;
+        self.learn_word = None;
+        self.spell_popup_deadline = None;
+        self.sync_punct_space_arm();
+        self.session += 1;
+        let view = View {
+            ready: false,
+            session: self.session,
+            ..Default::default()
+        };
+        *self.app.state::<Runtime>().view.lock().unwrap() = view.clone();
+        let _ = self.app.emit_to(LABEL, "snipcast://suggestions-view", view);
     }
     fn reset(&mut self) {
         self.word.reset();
+        self.spell_word.reset();
+        self.deferred_punct_spell = None;
+        self.clear_spell_undo();
         self.target = None;
         self.confirm = None;
         self.dirty = false;
@@ -1181,13 +2014,530 @@ impl Controller {
         TARGET_FOCUS.store(0, SeqCst);
         self.hide();
     }
+    fn load_spell_dict_words(&mut self) {
+        if let Ok(words) = self
+            .app
+            .state::<Runtime>()
+            .with_spell_dict(|d| d.list())
+        {
+            self.spell_dict_words = words.iter().map(|w| w.to_lowercase()).collect();
+            if let Some(checker) = self.spell_checker.as_mut() {
+                checker.sync_user_words(&words);
+            }
+        }
+    }
+    fn load_spell_replace_rules(&mut self) {
+        if let Ok(rules) = self
+            .app
+            .state::<Runtime>()
+            .with_spell_replace(|r| r.rules_map().clone())
+        {
+            self.spell_replace_rules = rules;
+        }
+    }
+    fn refresh_spell_lists_if_changed(&mut self) {
+        if let Ok(Some(words)) = self
+            .app
+            .state::<Runtime>()
+            .with_spell_dict(|d| d.reload_if_changed().then(|| d.list()))
+        {
+            self.spell_dict_words = words.iter().map(|w| w.to_lowercase()).collect();
+            if let Some(checker) = self.spell_checker.as_mut() {
+                checker.reset_checkers();
+                checker.sync_user_words(&words);
+            }
+            let _ = self.app.emit("snipcast://spellcheck-dict", &words);
+        }
+        if let Ok(Some(rules)) = self
+            .app
+            .state::<Runtime>()
+            .with_spell_replace(|r| r.reload_if_changed().then(|| r.rules_map().clone()))
+        {
+            let count = rules.len();
+            self.spell_replace_rules = rules;
+            let _ = self.app.emit("snipcast://spellcheck-replace", count);
+        }
+    }
+    fn ensure_spell_checker(&mut self) -> Option<&mut WinSpellChecker> {
+        if self.spell_checker.is_none() {
+            if self.spell_init_failed {
+                return None;
+            }
+            match WinSpellChecker::new() {
+                Ok(mut checker) => {
+                    let words: Vec<String> = self
+                        .app
+                        .state::<Runtime>()
+                        .with_spell_dict(|d| d.list())
+                        .unwrap_or_default();
+                    self.spell_dict_words = words.iter().map(|w| w.to_lowercase()).collect();
+                    checker.sync_user_words(&words);
+                    self.spell_checker = Some(checker);
+                    self.spell_status(String::new());
+                }
+                Err(_) => {
+                    self.spell_init_failed = true;
+                    self.spell_status(
+                        "Служба проверки правописания Windows недоступна".into(),
+                    );
+                    return None;
+                }
+            }
+        }
+        self.spell_checker.as_mut()
+    }
+    fn add_word_to_user_dict(&mut self, word: &str) {
+        let result = self
+            .app
+            .state::<Runtime>()
+            .with_spell_dict(|d| d.add(word));
+        match result {
+            Ok(Ok(words)) => {
+                self.spell_dict_words = words.iter().map(|w| w.to_lowercase()).collect();
+                self.spell_session.clear_word(word);
+                if let Some(checker) = self.spell_checker.as_mut() {
+                    checker.add_word(word);
+                }
+                let _ = self.app.emit("snipcast://spellcheck-dict", &words);
+                self.spell_status(String::new());
+            }
+            Ok(Err(err)) | Err(err) => {
+                self.spell_status(err);
+            }
+        }
+    }
+    unsafe fn show_spell_popup(
+        &mut self,
+        target: &Target,
+        spell: SpellPopupView,
+        mode_code: u8,
+        auto_dismiss: Option<Duration>,
+        keep_position: bool,
+    ) {
+        let Some(win) = self.app.get_webview_window(LABEL) else {
+            return;
+        };
+        if !keep_position {
+            self.popup_position = None;
+        }
+        let point = target
+            .anchor
+            .map(|r| POINT { x: r.x, y: r.y })
+            .unwrap_or_else(|| window_midpoint(target.hwnd));
+        let detected_scale = win
+            .available_monitors()
+            .ok()
+            .and_then(|monitors| {
+                monitors.into_iter().find(|m| {
+                    let p = m.position();
+                    let s = m.size();
+                    point.x >= p.x
+                        && point.y >= p.y
+                        && point.x < p.x + s.width as i32
+                        && point.y < p.y + s.height as i32
+                })
+            })
+            .map(|m| m.scale_factor())
+            .unwrap_or(1.);
+        let scale = self
+            .popup_position
+            .as_ref()
+            .map(|p| p.3)
+            .unwrap_or(detected_scale);
+        let width = (360. * scale).round() as i32;
+        let height = (spell_popup_height_css(&spell) as f64 * scale).round() as i32;
+        let work = monitor_work(point);
+        let (x, y, kind) = pinned_position(
+            &mut self.popup_position,
+            target.anchor,
+            target.field,
+            work,
+            width,
+            height,
+            scale,
+        );
+        let _ = win.set_size(tauri::PhysicalSize::new(width as u32, height as u32));
+        let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+        apply_popup_frame(POPUP.load(SeqCst) as HWND, width, height, scale);
+        self.hits.clear();
+        self.session += 1;
+        let view = View {
+            session: self.session,
+            query: String::new(),
+            ready: false,
+            hits: vec![],
+            selected: 0,
+            theme: self.cfg.theme.clone(),
+            placement: kind,
+            form: None,
+            spell: Some(spell),
+        };
+        *self.app.state::<Runtime>().view.lock().unwrap() = view.clone();
+        READY.store(false, SeqCst);
+        POPUP_MODE.store(mode_code, SeqCst);
+        VISIBLE.store(true, SeqCst);
+        TARGET_HWND.store(target.hwnd, SeqCst);
+        TARGET_FOCUS.store(target.focus, SeqCst);
+        self.spell_popup_deadline = auto_dismiss.map(|d| Instant::now() + d);
+        let _ = win.show();
+        show_popup_hwnd_noactivate_async(POPUP.load(SeqCst) as HWND);
+        let _ = self.app.emit_to(LABEL, "snipcast://suggestions-view", view);
+    }
+    unsafe fn check_spell_boundary(
+        &mut self,
+        word: String,
+        delimiter: String,
+        hwnd: usize,
+        child: usize,
+        seq: u64,
+    ) {
+        if !self.cfg.spellcheck.enabled
+            || !self.hits.is_empty()
+            || self.pending.is_some()
+            || word.is_empty()
+        {
+            return;
+        }
+        let can_defer_punct = is_bare_punctuation_delimiter(&delimiter);
+        if INPUT_SEQ.load(SeqCst) != seq {
+            if can_defer_punct && INPUT_SEQ.load(SeqCst) == seq + 1 {
+                self.deferred_punct_spell = Some(DeferredPunctSpell {
+                    word,
+                    delimiter,
+                    hwnd,
+                    focus: child,
+                    seq,
+                });
+            }
+            return;
+        }
+        let target = match self.target.clone() {
+            Some(t) if t.hwnd == hwnd && t.focus == child => t,
+            _ => match Target::inspect(&self.uia) {
+                Ok(t) => {
+                    TARGET_HWND.store(t.hwnd, SeqCst);
+                    TARGET_FOCUS.store(t.focus, SeqCst);
+                    self.target = Some(t.clone());
+                    t
+                }
+                Err(_) => return,
+            },
+        };
+        if spellcheck::is_excluded_app(&target.process_name, &self.cfg.spellcheck) {
+            return;
+        }
+        self.refresh_spell_lists_if_changed();
+        if self.spell_session.is_ignored(&word) {
+            return;
+        }
+        let lower = word.to_lowercase();
+        let decision = if let Some(replacement) = self.spell_replace_rules.get(&lower) {
+            let fixed = spellcheck::match_case(&word, replacement);
+            if fixed == word {
+                CheckDecision::Valid
+            } else {
+                CheckDecision::AutoCorrect(fixed)
+            }
+        } else {
+            if self.spell_dict_words.contains(&lower)
+                || spellcheck::should_skip_word(&word).is_some()
+            {
+                return;
+            }
+            let raw_suggestions = {
+                let Some(checker) = self.ensure_spell_checker() else {
+                    return;
+                };
+                match checker.check_word(&word, None) {
+                    Ok(Some(list)) => list,
+                    Ok(None) => return,
+                    Err(err) => {
+                        self.spell_status(err);
+                        return;
+                    }
+                }
+            };
+            if INPUT_SEQ.load(SeqCst) != seq {
+                if can_defer_punct && INPUT_SEQ.load(SeqCst) == seq + 1 {
+                    self.deferred_punct_spell = Some(DeferredPunctSpell {
+                        word,
+                        delimiter,
+                        hwnd,
+                        focus: child,
+                        seq,
+                    });
+                }
+                return;
+            }
+            spellcheck::decide(
+                &word,
+                &raw_suggestions,
+                &self.spell_dict_words,
+                self.spell_session.ignored_set(),
+            )
+        };
+        match decision {
+            CheckDecision::Valid | CheckDecision::Skip(_) => {}
+            CheckDecision::AutoCorrect(fixed) => {
+                let Some(verified) =
+                    verify_spell_target(&self.uia, hwnd, child, seq, &word, &delimiter, true)
+                else {
+                    if can_defer_punct && INPUT_SEQ.load(SeqCst) == seq + 1 {
+                        self.deferred_punct_spell = Some(DeferredPunctSpell {
+                            word,
+                            delimiter,
+                            hwnd,
+                            focus: child,
+                            seq,
+                        });
+                    }
+                    return;
+                };
+                if !wait_for_modifiers_released(hwnd, child, seq, false) {
+                    if can_defer_punct && INPUT_SEQ.load(SeqCst) == seq + 1 {
+                        self.deferred_punct_spell = Some(DeferredPunctSpell {
+                            word,
+                            delimiter,
+                            hwnd,
+                            focus: child,
+                            seq,
+                        });
+                    }
+                    return;
+                }
+                if INPUT_SEQ.load(SeqCst) != seq {
+                    if can_defer_punct && INPUT_SEQ.load(SeqCst) == seq + 1 {
+                        self.deferred_punct_spell = Some(DeferredPunctSpell {
+                            word,
+                            delimiter,
+                            hwnd,
+                            focus: child,
+                            seq,
+                        });
+                    }
+                    return;
+                }
+                if inject_spell_replacement(hwnd, child, seq, &word, &fixed, &delimiter).is_err() {
+                    return;
+                }
+                let seq_after = seq;
+                self.seq = seq_after;
+                TARGET_HWND.store(hwnd, SeqCst);
+                TARGET_FOCUS.store(child, SeqCst);
+                self.last_correction = Some(LastCorrection {
+                    original: word.clone(),
+                    corrected: fixed.clone(),
+                    delimiter,
+                    hwnd,
+                    focus: child,
+                    seq_after,
+                    at: Instant::now(),
+                });
+                SPELL_UNDO_ARMED.store(true, SeqCst);
+                self.sync_punct_space_arm();
+                if self.cfg.spellcheck.show_popup {
+                    self.show_spell_popup(
+                        &verified,
+                        SpellPopupView {
+                            mode: "corrected".into(),
+                            original: word,
+                            corrected: Some(fixed),
+                            candidates: vec![],
+                            selected: 0,
+                        },
+                        POPUP_SPELL_CORRECTED,
+                        Some(Duration::from_millis(3500)),
+                        false,
+                    );
+                }
+            }
+            CheckDecision::Ambiguous(candidates) => {
+                if !self.cfg.spellcheck.show_popup || candidates.is_empty() {
+                    return;
+                }
+                let Some(verified) =
+                    verify_spell_target(&self.uia, hwnd, child, seq, &word, &delimiter, true)
+                else {
+                    if can_defer_punct && INPUT_SEQ.load(SeqCst) == seq + 1 {
+                        self.deferred_punct_spell = Some(DeferredPunctSpell {
+                            word,
+                            delimiter,
+                            hwnd,
+                            focus: child,
+                            seq,
+                        });
+                    }
+                    return;
+                };
+                self.clear_spell_undo();
+                let capped: Vec<String> = candidates.into_iter().take(3).collect();
+                self.pending_spell = Some(PendingSpell {
+                    original: word.clone(),
+                    delimiter,
+                    candidates: capped.clone(),
+                    selected: 0,
+                    hwnd,
+                    focus: child,
+                    seq,
+                    target: verified.clone(),
+                });
+                self.seq = seq;
+                self.show_spell_popup(
+                    &verified,
+                    SpellPopupView {
+                        mode: "ambiguous".into(),
+                        original: word,
+                        corrected: None,
+                        candidates: capped,
+                        selected: 0,
+                    },
+                    POPUP_SPELL_AMBIGUOUS,
+                    None,
+                    false,
+                );
+                self.sync_punct_space_arm();
+            }
+        }
+    }
+    unsafe fn undo_last_correction(
+        &mut self,
+        expected_seq: u64,
+        also_add_dict: bool,
+        allow_wait_alt: bool,
+        from_consumed_backspace: bool,
+    ) {
+        if allow_wait_alt {
+            suppress_alt_menu();
+        }
+        let Some(lc) = self.last_correction.take() else {
+            SPELL_UNDO_ARMED.store(false, SeqCst);
+            self.sync_punct_space_arm();
+            if from_consumed_backspace {
+                let (cur_hwnd, cur_focus, _) = focus();
+                replay_backspace(cur_hwnd, cur_focus);
+            }
+            self.hide();
+            return;
+        };
+        SPELL_UNDO_ARMED.store(false, SeqCst);
+        self.sync_punct_space_arm();
+        let (cur_hwnd, cur_focus, _) = focus();
+        let valid_window = lc.at.elapsed() < Duration::from_secs(10)
+            && cur_hwnd == lc.hwnd
+            && cur_focus == lc.focus
+            && INPUT_SEQ.load(SeqCst) == expected_seq;
+        if !valid_window {
+            self.hide();
+            if from_consumed_backspace && cur_hwnd == lc.hwnd && cur_focus == lc.focus {
+                replay_backspace(lc.hwnd, lc.focus);
+            }
+            return;
+        }
+        self.hide();
+        if !wait_for_modifiers_released(lc.hwnd, lc.focus, expected_seq, allow_wait_alt) {
+            return;
+        }
+        let wait_delim = lc.delimiter.chars().count() > 1;
+        let Some(verified) = verify_spell_target(
+            &self.uia,
+            lc.hwnd,
+            lc.focus,
+            expected_seq,
+            &lc.corrected,
+            &lc.delimiter,
+            wait_delim,
+        ) else {
+            if from_consumed_backspace {
+                replay_backspace(lc.hwnd, lc.focus);
+            }
+            return;
+        };
+        if inject_spell_replacement(
+            lc.hwnd,
+            lc.focus,
+            expected_seq,
+            &lc.corrected,
+            &lc.original,
+            &lc.delimiter,
+        )
+        .is_err()
+        {
+            return;
+        }
+        if also_add_dict {
+            self.add_word_to_user_dict(&lc.original);
+            return;
+        }
+        let show_learn = self.spell_session.record_undo(&lc.original);
+        if show_learn && self.cfg.spellcheck.show_popup {
+            let now_seq = INPUT_SEQ.load(SeqCst);
+            self.seq = now_seq;
+            self.learn_word = Some((lc.original.clone(), verified.clone(), now_seq));
+            self.show_spell_popup(
+                &verified,
+                SpellPopupView {
+                    mode: "learn".into(),
+                    original: lc.original,
+                    corrected: None,
+                    candidates: vec![],
+                    selected: 0,
+                },
+                POPUP_SPELL_LEARN,
+                None,
+                false,
+            );
+        } else {
+            self.spell_status(String::new());
+        }
+    }
+    unsafe fn choose_spell_candidate(
+        &mut self,
+        idx: usize,
+        expected_seq: u64,
+        allow_wait_alt: bool,
+    ) {
+        if allow_wait_alt {
+            suppress_alt_menu();
+        }
+        let Some(pending) = self.pending_spell.clone() else {
+            return;
+        };
+        let Some(candidate) = pending.candidates.get(idx).cloned() else {
+            return;
+        };
+        self.pending_spell = None;
+        self.hide();
+        if !wait_for_modifiers_released(pending.hwnd, pending.focus, expected_seq, allow_wait_alt) {
+            return;
+        }
+        let wait_delim = pending.delimiter.chars().count() > 1;
+        let Some(_) = verify_spell_target(
+            &self.uia,
+            pending.hwnd,
+            pending.focus,
+            expected_seq,
+            &pending.original,
+            &pending.delimiter,
+            wait_delim,
+        ) else {
+            return;
+        };
+        let _ = inject_spell_replacement(
+            pending.hwnd,
+            pending.focus,
+            expected_seq,
+            &pending.original,
+            &candidate,
+            &pending.delimiter,
+        );
+    }
     unsafe fn recover_word(&mut self) {
         if !self.cfg.text_suggestions.enabled || self.pending.is_some() {
             self.recover = false;
             return;
         }
         let revision = INPUT_SEQ.load(SeqCst);
-        let target = match Target::inspect(&self.uia, &self.cfg) {
+        let target = match Target::inspect_for_suggestions(&self.uia, &self.cfg) {
             Ok(target) => target,
             Err(error) => {
                 self.ime_active = error == "Ожидается завершение композиции IME";
@@ -1239,6 +2589,8 @@ impl Controller {
         self.dirty = true;
     }
     fn reload(&mut self) {
+        self.load_spell_dict_words();
+        self.load_spell_replace_rules();
         match crate::data::load_all_templates(&self.cfg) {
             Ok(rows) => {
                 self.index = core::build_index(&rows);
@@ -1252,6 +2604,7 @@ impl Controller {
                 self.status("Не удалось загрузить шаблоны".into());
             }
         }
+        self.spell_status(String::new());
     }
     fn files(&self) -> Vec<(std::path::PathBuf, u64, u128)> {
         let mut paths = vec![crate::data::variables_path()];
@@ -1294,18 +2647,25 @@ impl Controller {
             .query(&self.cfg.text_suggestions)
             .map(str::to_owned)
         else {
-            self.hide();
+            if !self.spell_popup_active() {
+                self.hide();
+            }
             return;
         };
         if self.seq != INPUT_SEQ.load(SeqCst) {
-            self.hide();
+            if !self.spell_popup_active() {
+                self.hide();
+            }
             return;
         }
-        let new = match Target::inspect(&self.uia, &self.cfg) {
+        let new = match Target::inspect_for_suggestions(&self.uia, &self.cfg) {
             Ok(t) => t,
             Err(e) => {
-                self.reset();
+                self.word.reset();
                 self.word.dismiss();
+                if !self.spell_popup_active() {
+                    self.hide();
+                }
                 self.status(e);
                 return;
             }
@@ -1319,7 +2679,9 @@ impl Controller {
         // A UIA call may observe a newer key before that key reaches this worker.
         // Do not reset the word using a snapshot from a different input revision.
         if self.seq != INPUT_SEQ.load(SeqCst) {
-            self.hide();
+            if !self.spell_popup_active() {
+                self.hide();
+            }
             return;
         }
         if same && !suffix {
@@ -1335,13 +2697,18 @@ impl Controller {
             self.unconfirmed = Some((self.seq, since));
             if since.elapsed() < Duration::from_millis(250) {
                 self.dirty = true;
-                self.hide();
+                if !self.spell_popup_active() {
+                    self.hide();
+                }
                 return;
             }
         }
         if !same || !suffix {
-            self.reset();
+            self.word.reset();
             self.word.dismiss();
+            if !self.spell_popup_active() {
+                self.hide();
+            }
             return;
         }
         self.unconfirmed = None;
@@ -1353,14 +2720,23 @@ impl Controller {
             .query(&self.cfg.text_suggestions)
             .map(str::to_owned)
         else {
-            self.hide();
+            if !self.spell_popup_active() {
+                self.hide();
+            }
             return;
         };
         let hits = core::search(&self.index, &query, self.cfg.text_suggestions.search_text);
         if hits.is_empty() {
-            self.hide();
+            if !self.spell_popup_active() {
+                self.hide();
+            }
             return;
         }
+        self.pending_spell = None;
+        self.deferred_punct_spell = None;
+        self.learn_word = None;
+        self.spell_popup_deadline = None;
+        self.sync_punct_space_arm();
         self.target = Some(new.clone());
         self.hits = hits;
         self.selected = self.selected.min(self.hits.len() - 1);
@@ -1452,13 +2828,15 @@ impl Controller {
             theme: self.cfg.theme.clone(),
             placement: kind,
             form: None,
+            spell: None,
         };
         *self.app.state::<Runtime>().view.lock().unwrap() = view.clone();
+        POPUP_MODE.store(POPUP_SUGGESTIONS, SeqCst);
         VISIBLE.store(true, SeqCst);
         TARGET_HWND.store(new.hwnd, SeqCst);
         TARGET_FOCUS.store(new.focus, SeqCst);
         let _ = win.show();
-        ShowWindow(POPUP.load(SeqCst) as HWND, SW_SHOWNOACTIVATE);
+        show_popup_hwnd_noactivate_async(POPUP.load(SeqCst) as HWND);
         let _ = self.app.emit_to(LABEL, "snipcast://suggestions-view", view);
         if self.confirm.take() == Some(self.seq) && self.seq == INPUT_SEQ.load(SeqCst) {
             self.choose(None);
@@ -1476,6 +2854,9 @@ impl Controller {
         seq: u64,
         consumed: bool,
     ) {
+        if should_ignore_hook_key(vk as usize) {
+            return;
+        }
         if self.pending.is_some() {
             // Modifier/key releases from the invocation can arrive before the
             // form takes focus; they do not change the source fragment.
@@ -1484,7 +2865,7 @@ impl Controller {
             }
             return;
         }
-        if !self.cfg.text_suggestions.enabled
+        if (!self.cfg.text_suggestions.enabled && !self.cfg.spellcheck.enabled)
             || up
             || matches!(vk,0x10..=0x12|0xa0..=0xa5|0x5b|0x5c)
         {
@@ -1492,31 +2873,209 @@ impl Controller {
         }
         if consumed {
             self.seq = seq;
-            match vk {
-                13 => {
-                    self.confirm = Some(seq);
-                    self.dirty = true;
-                    self.publish(); // Finish the latest query instead of selecting a stale row.
-                }
-                27 => {
-                    self.word.dismiss();
-                    self.hide();
-                }
-                0x26 | 0x28 => {
-                    if !self.hits.is_empty() {
-                        self.selected = if vk == 0x28 {
-                            (self.selected + 1) % self.hits.len()
-                        } else {
-                            (self.selected + self.hits.len() - 1) % self.hits.len()
-                        };
+            if !self.hits.is_empty() && POPUP_MODE.load(SeqCst) == POPUP_SUGGESTIONS {
+                match vk {
+                    13 => {
+                        self.confirm = Some(seq);
                         self.dirty = true;
+                        self.publish(); // Finish the latest query instead of selecting a stale row.
                     }
+                    27 => {
+                        self.word.dismiss();
+                        self.hide();
+                    }
+                    0x26 | 0x28 => {
+                        if !self.hits.is_empty() {
+                            self.selected = if vk == 0x28 {
+                                (self.selected + 1) % self.hits.len()
+                            } else {
+                                (self.selected + self.hits.len() - 1) % self.hits.len()
+                            };
+                            self.dirty = true;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
+            } else if let Some(mut pending) = self.pending_spell.clone() {
+                match (vk, m) {
+                    (0x26 | 0x28, 0) => {
+                        let rows = pending.candidates.len() + 1;
+                        pending.selected = if vk == 0x28 {
+                            (pending.selected + 1) % rows
+                        } else {
+                            (pending.selected + rows - 1) % rows
+                        };
+                        pending.seq = seq;
+                        let target = pending.target.clone();
+                        let view = SpellPopupView {
+                            mode: "ambiguous".into(),
+                            original: pending.original.clone(),
+                            corrected: None,
+                            candidates: pending.candidates.clone(),
+                            selected: pending.selected,
+                        };
+                        self.pending_spell = Some(pending);
+                        self.show_spell_popup(
+                            &target,
+                            view,
+                            POPUP_SPELL_AMBIGUOUS,
+                            None,
+                            true,
+                        );
+                        self.sync_punct_space_arm();
+                    }
+                    (13, 0) => {
+                        if pending.selected < pending.candidates.len() {
+                            self.choose_spell_candidate(pending.selected, seq, false);
+                        } else {
+                            self.add_word_to_user_dict(&pending.original);
+                            self.hide();
+                        }
+                    }
+                    (27, 0) => {
+                        self.hide();
+                    }
+                    (0x31..=0x33, 4) => {
+                        let idx = (vk - 0x31) as usize;
+                        if idx < pending.candidates.len() {
+                            self.choose_spell_candidate(idx, seq, true);
+                        } else {
+                            suppress_alt_menu();
+                            pending.seq = seq;
+                            let target = pending.target.clone();
+                            let view = SpellPopupView {
+                                mode: "ambiguous".into(),
+                                original: pending.original.clone(),
+                                corrected: None,
+                                candidates: pending.candidates.clone(),
+                                selected: pending.selected,
+                            };
+                            self.pending_spell = Some(pending);
+                            self.show_spell_popup(
+                                &target,
+                                view,
+                                POPUP_SPELL_AMBIGUOUS,
+                                None,
+                                true,
+                            );
+                            self.sync_punct_space_arm();
+                        }
+                    }
+                    (0x44, 4) => {
+                        suppress_alt_menu();
+                        self.add_word_to_user_dict(&pending.original);
+                        self.hide();
+                    }
+                    _ => {}
+                }
+            } else if let Some((word, _, _)) = self.learn_word.clone() {
+                match (vk, m) {
+                    (0x44, 4) | (13, 0) => {
+                        if m == 4 {
+                            suppress_alt_menu();
+                        }
+                        self.learn_word = None;
+                        self.add_word_to_user_dict(&word);
+                        self.hide();
+                    }
+                    (27, 0) => {
+                        self.hide();
+                    }
+                    _ => {}
+                }
+            } else if let Some(lc) = self.last_correction.clone() {
+                match (vk, m) {
+                    (0x08, 0) => {
+                        if seq == lc.seq_after + 1 {
+                            self.undo_last_correction(seq, false, false, true);
+                        } else {
+                            self.clear_spell_undo();
+                            self.hide();
+                            replay_backspace(hwnd, child);
+                        }
+                    }
+                    (0x44, 4) => {
+                        if seq == lc.seq_after + 1 {
+                            self.undo_last_correction(seq, true, true, false);
+                        } else {
+                            suppress_alt_menu();
+                            self.clear_spell_undo();
+                            self.hide();
+                        }
+                    }
+                    (27, 0) => {
+                        self.clear_spell_undo();
+                        self.hide();
+                    }
+                    _ => {}
+                }
+            } else if vk == 0x08 && m == 0 {
+                replay_backspace(hwnd, child);
             }
             return;
         }
         self.confirm = None;
+        if vk == VK_SPACE as u32 && m == 0 && self.hits.is_empty() {
+            if let Some(pending) = self.pending_spell.as_mut() {
+                if pending.try_absorb_trailing_space(hwnd, child, seq) {
+                    self.deferred_punct_spell = None;
+                    self.word.reset();
+                    self.spell_word.reset();
+                    self.dirty = false;
+                    self.seq = seq;
+                    self.sync_punct_space_arm();
+                    if self.spell_popup_active()
+                        && VISIBLE.load(SeqCst)
+                        && INPUT_SEQ.load(SeqCst) == seq
+                    {
+                        READY.store(true, SeqCst);
+                    }
+                    return;
+                }
+            }
+            if let Some(lc) = self.last_correction.as_mut() {
+                let now = Instant::now();
+                if lc.try_absorb_trailing_space(hwnd, child, seq, now) {
+                    self.deferred_punct_spell = None;
+                    self.word.reset();
+                    self.spell_word.reset();
+                    self.dirty = false;
+                    self.seq = seq;
+                    self.sync_punct_space_arm();
+                    if POPUP_MODE.load(SeqCst) == POPUP_SPELL_CORRECTED && VISIBLE.load(SeqCst) {
+                        self.spell_popup_deadline = Some(now + Duration::from_millis(3500));
+                        if INPUT_SEQ.load(SeqCst) == seq {
+                            READY.store(true, SeqCst);
+                        }
+                    }
+                    if INPUT_SEQ.load(SeqCst) == seq {
+                        SPELL_UNDO_ARMED.store(true, SeqCst);
+                    }
+                    return;
+                }
+            }
+            if let Some(deferred) = self.deferred_punct_spell.take() {
+                if deferred.hwnd == hwnd && deferred.focus == child && seq == deferred.seq + 1 {
+                    self.word.reset();
+                    self.spell_word.reset();
+                    self.dirty = false;
+                    self.seq = seq;
+                    self.check_spell_boundary(
+                        deferred.word,
+                        format!("{} ", deferred.delimiter),
+                        hwnd,
+                        child,
+                        seq,
+                    );
+                    return;
+                }
+            }
+        }
+        self.deferred_punct_spell = None;
+        if self.spell_popup_active() {
+            self.hide();
+        }
+        self.clear_spell_undo();
         if matches!(vk, 0xe5 | 0xe7) {
             self.reset();
             self.recover = true;
@@ -1528,10 +3087,6 @@ impl Controller {
             self.recover = true;
             return;
         }
-        if m & 13 != 0 || matches!(vk, 9 | 13 | 27 | 0x20..=0x28 | 0x2e | 0x2d) {
-            self.reset();
-            return;
-        }
         if self
             .target
             .as_ref()
@@ -1539,8 +3094,33 @@ impl Controller {
         {
             self.reset();
         }
+        if m & 13 != 0 || matches!(vk, 9 | 27 | 0x21..=0x28 | 0x2e | 0x2d) {
+            self.reset();
+            return;
+        }
+        if vk == 0x20 || vk == 13 {
+            let had_template_popup = !self.hits.is_empty();
+            let completed = self.spell_word.take_word();
+            self.word.reset();
+            self.dirty = false;
+            if !self.hits.is_empty() {
+                self.hide();
+            }
+            self.seq = seq;
+            if let Some(delim) = key_boundary_delimiter(vk, m) {
+                if !had_template_popup
+                    && self.cfg.spellcheck.enabled
+                    && spellcheck::is_trigger_char(delim, &self.cfg.spellcheck)
+                {
+                    if let Some(word) = completed {
+                        self.check_spell_boundary(word, delim.to_string(), hwnd, child, seq);
+                    }
+                }
+            }
+            return;
+        }
         if self.target.is_none() {
-            match Target::inspect(&self.uia, &self.cfg) {
+            match Target::inspect(&self.uia) {
                 Ok(t) => {
                     TARGET_HWND.store(t.hwnd, SeqCst);
                     TARGET_FOCUS.store(t.focus, SeqCst);
@@ -1548,16 +3128,43 @@ impl Controller {
                 }
                 Err(e) => {
                     self.word.dismiss();
-                    self.status(e);
+                    self.spell_word.reset();
+                    if self.cfg.text_suggestions.enabled {
+                        self.status(e.clone());
+                    }
+                    if self.cfg.spellcheck.enabled && !e.is_empty() {
+                        self.spell_status(e);
+                    }
                     return;
                 }
             }
         }
+        let process_name = self
+            .target
+            .as_ref()
+            .map(|t| t.process_name.clone())
+            .unwrap_or_default();
+        let allow_suggestions =
+            self.cfg.text_suggestions.enabled && !is_suggestions_excluded(&process_name, &self.cfg);
+        let allow_spellcheck = self.cfg.spellcheck.enabled
+            && !spellcheck::is_excluded_app(&process_name, &self.cfg.spellcheck);
+        if self.cfg.text_suggestions.enabled && !allow_suggestions {
+            self.word.dismiss();
+            self.status("Приложение в исключениях".into());
+        }
+        if !allow_suggestions && !allow_spellcheck {
+            return;
+        }
         self.seq = seq;
         if vk == 8 {
-            self.word.backspace();
-            self.selected = 0;
-            self.dirty = true;
+            if allow_suggestions {
+                self.word.backspace();
+                self.selected = 0;
+                self.dirty = true;
+            }
+            if allow_spellcheck {
+                self.spell_word.backspace();
+            }
             return;
         }
         let mut state = [0u8; 256];
@@ -1568,8 +3175,7 @@ impl Controller {
             state[v] = (state[v] & 1) | if m & b != 0 { 0x80 } else { 0 };
         }
         // No kernel keyboard-state mutation: preserve dead keys and the application's TranslateMessage.
-        let layout =
-            GetKeyboardLayout(GetWindowThreadProcessId(hwnd as HWND, std::ptr::null_mut()));
+        let layout = target_keyboard_layout(hwnd, child);
         let mut chars = [0u16; 16];
         let n = ToUnicodeEx(vk, scan, state.as_ptr(), chars.as_mut_ptr(), 16, 4, layout);
         if n < 0 {
@@ -1583,12 +3189,32 @@ impl Controller {
             self.reset();
             return;
         }
-        self.word.push(
-            &String::from_utf16_lossy(&chars[..n.min(16) as usize]),
-            &self.cfg.text_suggestions.trigger,
-        );
-        self.selected = 0;
-        self.dirty = true;
+        let typed = String::from_utf16_lossy(&chars[..n.min(16) as usize]);
+        let had_template_popup = !self.hits.is_empty();
+        if allow_suggestions {
+            self.word.push(&typed, &self.cfg.text_suggestions.trigger);
+            self.selected = 0;
+            self.dirty = true;
+        }
+        if allow_spellcheck {
+            let trig = if self.cfg.text_suggestions.enabled
+                && self.cfg.text_suggestions.mode == "trigger"
+            {
+                self.cfg.text_suggestions.trigger.clone()
+            } else {
+                String::new()
+            };
+            for c in typed.chars() {
+                if let Some(word) =
+                    self.spell_word
+                        .feed_typed_char(c, &trig, &self.cfg.spellcheck)
+                {
+                    if !had_template_popup && self.hits.is_empty() && self.pending.is_none() {
+                        self.check_spell_boundary(word, c.to_string(), hwnd, child, seq);
+                    }
+                }
+            }
+        }
     }
     unsafe fn choose(&mut self, index: Option<usize>) {
         let Some(entry) = self
@@ -1609,7 +3235,7 @@ impl Controller {
             self.reset();
             return;
         }
-        let check = Target::inspect(&self.uia, &self.cfg).ok();
+        let check = Target::inspect_for_suggestions(&self.uia, &self.cfg).ok();
         if !check.as_ref().is_some_and(|t| {
             saved.same_field(t, &self.uia) && t.suffix(&replace, &self.cfg.text_suggestions.trigger)
         }) {
@@ -1621,6 +3247,8 @@ impl Controller {
         let popup_position = self.popup_position.clone();
         self.hide();
         self.word.reset();
+        self.spell_word.reset();
+        self.clear_spell_undo();
         self.target = None;
         if core::has_fields(&text) {
             self.popup_position = popup_position;
@@ -1642,6 +3270,7 @@ impl Controller {
             view.session = self.session;
             view.theme = self.cfg.theme.clone();
             view.form = Some(pending);
+            view.spell = None;
             if let Some(window) = self.app.get_webview_window(LABEL) {
                 self.resize_form(quick_form_height(
                     &view.form.as_ref().unwrap().text,
@@ -1653,7 +3282,7 @@ impl Controller {
                     .map(|p| p.2.clone())
                     .unwrap_or_default();
                 let _ = window.show();
-                ShowWindow(POPUP.load(SeqCst) as HWND, SW_SHOWNOACTIVATE);
+                show_popup_hwnd_noactivate_async(POPUP.load(SeqCst) as HWND);
             }
             *self.app.state::<Runtime>().view.lock().unwrap() = view.clone();
             if let Err(error) = activate_form(&self.app, self.pending.as_ref().unwrap().1.hwnd) {
@@ -1704,7 +3333,7 @@ impl Controller {
         let _replacing = ReplacingGuard::new();
         let deadline = Instant::now() + Duration::from_millis(if from_form { 500 } else { 0 });
         let fresh = loop {
-            let snapshot = Target::inspect(&self.uia, &self.cfg);
+            let snapshot = Target::inspect_for_suggestions(&self.uia, &self.cfg);
             if focus().0 != saved.hwnd || start_seq != INPUT_SEQ.load(SeqCst) {
                 return Err("Место ввода изменилось при возврате фокуса".into());
             }
@@ -1800,10 +3429,31 @@ impl Controller {
         match cmd {
             Command::Configure(c) => {
                 self.cfg = c;
-                ENABLED.store(self.cfg.text_suggestions.enabled, SeqCst);
+                ENABLED.store(
+                    self.cfg.text_suggestions.enabled || self.cfg.spellcheck.enabled,
+                    SeqCst,
+                );
+                if !self.cfg.spellcheck.enabled {
+                    self.spell_word.reset();
+                    self.deferred_punct_spell = None;
+                    self.clear_spell_undo();
+                    if self.spell_popup_active() {
+                        self.hide();
+                    }
+                }
                 self.pending = None;
                 *self.app.state::<Runtime>().pending.lock().unwrap() = None;
                 self.reload();
+            }
+            Command::SyncDictionary(words) => {
+                self.spell_dict_words = words.iter().map(|w| w.to_lowercase()).collect();
+                if let Some(checker) = self.spell_checker.as_mut() {
+                    checker.reset_checkers();
+                    checker.sync_user_words(&words);
+                }
+            }
+            Command::SyncReplace(rules) => {
+                self.spell_replace_rules = rules;
             }
             Command::Reset => {
                 if self.pending.is_none() {
@@ -1867,10 +3517,13 @@ impl Controller {
                 }
                 match action.as_str() {
                     "ready" => {
+                        let valid_suggestions =
+                            !self.hits.is_empty() && self.cfg.text_suggestions.enabled;
+                        let valid_spell =
+                            self.spell_popup_active() && self.cfg.spellcheck.enabled;
                         if self.seq == INPUT_SEQ.load(SeqCst)
-                            && !self.hits.is_empty()
                             && self.pending.is_none()
-                            && self.cfg.text_suggestions.enabled
+                            && (valid_suggestions || valid_spell)
                         {
                             let f = focus();
                             if f.0 == TARGET_HWND.load(SeqCst) && f.1 == TARGET_FOCUS.load(SeqCst) {
@@ -1879,9 +3532,35 @@ impl Controller {
                         }
                     }
                     "choose" => self.choose(index),
+                    "spell-choose" => {
+                        if let (Some(idx), Some(pending)) = (index, self.pending_spell.clone()) {
+                            self.choose_spell_candidate(idx, pending.seq, false);
+                        }
+                    }
+                    "spell-undo" => {
+                        if let Some(lc) = self.last_correction.clone() {
+                            self.undo_last_correction(lc.seq_after, false, false, false);
+                        }
+                    }
+                    "spell-add-dict" => {
+                        if let Some(pending) = self.pending_spell.clone() {
+                            self.add_word_to_user_dict(&pending.original);
+                            self.hide();
+                        } else if let Some(lc) = self.last_correction.clone() {
+                            self.undo_last_correction(lc.seq_after, true, false, false);
+                        } else if let Some((word, _, _)) = self.learn_word.take() {
+                            self.add_word_to_user_dict(&word);
+                            self.hide();
+                        }
+                    }
                     "dismiss" => {
-                        self.word.dismiss();
-                        self.hide();
+                        if self.spell_popup_active() {
+                            self.clear_spell_undo();
+                            self.hide();
+                        } else {
+                            self.word.dismiss();
+                            self.hide();
+                        }
                     }
                     _ => {}
                 }
@@ -2474,6 +4153,17 @@ fn worker(app: tauri::AppHandle, cfg: AppConfig, rx: mpsc::Receiver<Command>) {
             index: vec![],
             vars: Default::default(),
             word: Word::default(),
+            spell_word: SpellWord::default(),
+            spell_checker: None,
+            spell_init_failed: false,
+            spell_dict_words: HashSet::new(),
+            spell_replace_rules: HashMap::new(),
+            spell_session: SessionMemory::new(),
+            last_correction: None,
+            pending_spell: None,
+            deferred_punct_spell: None,
+            learn_word: None,
+            spell_popup_deadline: None,
             target: None,
             hits: vec![],
             selected: 0,
@@ -2490,7 +4180,10 @@ fn worker(app: tauri::AppHandle, cfg: AppConfig, rx: mpsc::Receiver<Command>) {
             popup_position: None,
             last_files: vec![],
         };
-        ENABLED.store(c.cfg.text_suggestions.enabled, SeqCst);
+        ENABLED.store(
+            c.cfg.text_suggestions.enabled || c.cfg.spellcheck.enabled,
+            SeqCst,
+        );
         c.reload();
         c.last_files = c.files();
         let mut poll = Instant::now();
@@ -2498,9 +4191,41 @@ fn worker(app: tauri::AppHandle, cfg: AppConfig, rx: mpsc::Receiver<Command>) {
             if LOST.swap(false, SeqCst) {
                 c.reset();
             }
-            match rx.recv_timeout(Duration::from_millis(25)) {
+            let wait = if c.dirty || c.recover || !c.hits.is_empty() {
+                Duration::from_millis(25)
+            } else {
+                let mut timeout = Duration::from_millis(250);
+                let now = Instant::now();
+                if let Some(deadline) = c.spell_popup_deadline {
+                    timeout = timeout.min(
+                        deadline
+                            .saturating_duration_since(now)
+                            .max(Duration::from_millis(1)),
+                    );
+                }
+                if let Some(lc) = &c.last_correction {
+                    let undo_deadline = lc.at + Duration::from_secs(10);
+                    timeout = timeout.min(
+                        undo_deadline
+                            .saturating_duration_since(now)
+                            .max(Duration::from_millis(1)),
+                    );
+                }
+                timeout
+            };
+            match rx.recv_timeout(wait) {
                 Ok(cmd) => c.command(cmd),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(deadline) = c.spell_popup_deadline {
+                        if Instant::now() >= deadline {
+                            c.hide_spell_popup_keep_undo();
+                        }
+                    }
+                    if let Some(lc) = &c.last_correction {
+                        if lc.at.elapsed() >= Duration::from_secs(10) {
+                            c.clear_spell_undo();
+                        }
+                    }
                     if c.recover {
                         c.recover_word();
                     }
@@ -2510,7 +4235,7 @@ fn worker(app: tauri::AppHandle, cfg: AppConfig, rx: mpsc::Receiver<Command>) {
                     if c.pending.is_none() && !c.hits.is_empty() && c.seq == INPUT_SEQ.load(SeqCst)
                     {
                         let revision = c.seq;
-                        let fresh = Target::inspect(&c.uia, &c.cfg).ok();
+                        let fresh = Target::inspect_for_suggestions(&c.uia, &c.cfg).ok();
                         let valid = fresh.as_ref().is_some_and(|f| {
                             c.target.as_ref().is_some_and(|t| {
                                 t.same_field(f, &c.uia)
@@ -3197,5 +4922,657 @@ mod tests {
             .iter()
             .all(|x| unsafe { x.Anonymous.ki.dwExtraInfo == INJECT_TAG }));
         assert!(selection_inputs("🙂").is_err());
+    }
+    #[test]
+    fn hook_key_consumption_respects_popup_modes_and_undo_arm() {
+        // Standalone first-backspace undo works even with no popup visible/ready.
+        assert!(consume_hook_key(0x08, false, false, 0, false, false, POPUP_NONE, true));
+        assert!(!consume_hook_key(0x08, false, false, 1, false, false, POPUP_NONE, true));
+        assert!(!consume_hook_key(0x08, true, false, 0, false, false, POPUP_NONE, true));
+        assert!(!consume_hook_key(0x41, false, false, 0, false, false, POPUP_NONE, true));
+        assert!(!consume_hook_key(0x08, false, false, 0, false, false, POPUP_NONE, false));
+
+        // Ambiguous popup requires ready + visible; consumes arrows, Enter, Esc, Alt+1..3, Alt+D only.
+        for (vk, mods) in [
+            (0x26, 0),
+            (0x28, 0),
+            (13, 0),
+            (27, 0),
+            (0x31, 4),
+            (0x32, 4),
+            (0x33, 4),
+            (0x44, 4),
+        ] {
+            assert!(
+                consume_hook_key(vk, false, false, mods, true, true, POPUP_SPELL_AMBIGUOUS, false),
+                "expected consume for vk={vk:#x} mods={mods}"
+            );
+            assert!(
+                !consume_hook_key(vk, false, false, mods, false, true, POPUP_SPELL_AMBIGUOUS, false),
+                "must not consume before ready for vk={vk:#x}"
+            );
+        }
+        // Regular typing keys (letters, bare digits, Space, Backspace, Ctrl+D) must pass through!
+        for (vk, mods) in [
+            (0x41, 0),
+            (0x44, 0),
+            (0x44, 1),
+            (0x31, 0),
+            (0x20, 0),
+            (0x08, 0),
+            (0x34, 4),
+        ] {
+            assert!(
+                !consume_hook_key(vk, false, false, mods, true, true, POPUP_SPELL_AMBIGUOUS, false),
+                "must pass through vk={vk:#x} mods={mods}"
+            );
+        }
+
+        // Corrected popup: bare Backspace immediately; Alt+D and Esc when ready; letters/Enter/Space pass through.
+        assert!(consume_hook_key(0x08, false, false, 0, false, true, POPUP_SPELL_CORRECTED, true));
+        assert!(consume_hook_key(0x44, false, false, 4, true, true, POPUP_SPELL_CORRECTED, true));
+        assert!(consume_hook_key(27, false, false, 0, true, true, POPUP_SPELL_CORRECTED, true));
+        assert!(!consume_hook_key(13, false, false, 0, true, true, POPUP_SPELL_CORRECTED, true));
+        assert!(!consume_hook_key(0x20, false, false, 0, true, true, POPUP_SPELL_CORRECTED, true));
+        assert!(!consume_hook_key(0x41, false, false, 0, true, true, POPUP_SPELL_CORRECTED, true));
+
+        // Learn popup: Alt+D, bare Enter, bare Esc when ready; everything else passes through.
+        assert!(consume_hook_key(0x44, false, false, 4, true, true, POPUP_SPELL_LEARN, false));
+        assert!(consume_hook_key(13, false, false, 0, true, true, POPUP_SPELL_LEARN, false));
+        assert!(consume_hook_key(27, false, false, 0, true, true, POPUP_SPELL_LEARN, false));
+        assert!(!consume_hook_key(0x08, false, false, 0, true, true, POPUP_SPELL_LEARN, false));
+        assert!(!consume_hook_key(0x41, false, false, 0, true, true, POPUP_SPELL_LEARN, false));
+
+        // Suggestions popup preserves first-Enter behavior while visible.
+        assert!(consume_hook_key(13, false, false, 0, false, true, POPUP_SUGGESTIONS, false));
+        assert!(!consume_hook_key(0x44, false, false, 4, true, true, POPUP_SUGGESTIONS, false));
+    }
+    #[test]
+    fn spell_replace_plan_uses_native_layout_vks_and_safe_fallback() {
+        unsafe fn replay_text_inputs(inputs: &[INPUT], layout: HKL, caps_lock: bool) -> String {
+            let mut shift_down = false;
+            let mut out = String::new();
+            for input in inputs {
+                let ki = input.Anonymous.ki;
+                assert_eq!(ki.dwExtraInfo, INJECT_TAG);
+                let is_up = ki.dwFlags & KEYEVENTF_KEYUP != 0;
+                if ki.dwFlags & KEYEVENTF_UNICODE != 0 {
+                    if !is_up {
+                        out.push(char::from_u32(ki.wScan as u32).unwrap());
+                    }
+                    continue;
+                }
+                if ki.wVk == VK_LSHIFT {
+                    shift_down = !is_up;
+                    continue;
+                }
+                if is_up {
+                    continue;
+                }
+                if ki.wVk == VK_SPACE {
+                    out.push(' ');
+                    continue;
+                }
+                if ki.wVk == VK_RETURN {
+                    out.push('\r');
+                    continue;
+                }
+                let mut state = [0u8; 256];
+                if caps_lock {
+                    state[VK_CAPITAL as usize] = 0x01;
+                }
+                if shift_down {
+                    state[VK_SHIFT as usize] = 0x80;
+                    state[VK_LSHIFT as usize] = 0x80;
+                }
+                let mut buf = [0u16; 8];
+                let n = ToUnicodeEx(
+                    ki.wVk as u32,
+                    ki.wScan as u32,
+                    state.as_ptr(),
+                    buf.as_mut_ptr(),
+                    buf.len() as i32,
+                    4,
+                    layout,
+                );
+                assert_eq!(n, 1, "expected 1 char for vk={:#x} scan={:#x}", ki.wVk, ki.wScan);
+                out.push(char::from_u32(buf[0] as u32).unwrap());
+            }
+            assert!(!shift_down, "VK_LSHIFT must never be left pressed");
+            out
+        }
+
+        unsafe {
+            // Null layout falls back cleanly to KEYEVENTF_UNICODE for letters, while keeping
+            // VK_BACK (scan 0x0E), VK_SPACE (scan 0x39), and VK_RETURN (scan 0x1C) as real VKs.
+            let fallback = build_spell_replace_plan("привте", "привет", " ", std::ptr::null_mut(), false);
+            assert!(fallback.uses_unicode_fallback);
+            assert_eq!(fallback.backspaces.len(), 14);
+            assert_eq!(
+                fallback.step_lens.iter().map(|&n| n as usize).sum::<usize>(),
+                fallback.text_inputs.len()
+            );
+            for i in 0..7 {
+                assert_eq!(fallback.backspaces[i * 2].Anonymous.ki.wVk, VK_BACK);
+                assert_eq!(fallback.backspaces[i * 2].Anonymous.ki.wScan, 0x0E);
+                assert_eq!(fallback.backspaces[i * 2].Anonymous.ki.dwFlags, 0);
+                assert_eq!(fallback.backspaces[i * 2 + 1].Anonymous.ki.wVk, VK_BACK);
+                assert_eq!(fallback.backspaces[i * 2 + 1].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+            }
+            // Trailing space uses VK_SPACE (never KEYEVENTF_UNICODE 0x0020 which collides with 'd' scan code).
+            let sp_down = &fallback.text_inputs[fallback.text_inputs.len() - 2];
+            let sp_up = &fallback.text_inputs[fallback.text_inputs.len() - 1];
+            assert_eq!(sp_down.Anonymous.ki.wVk, VK_SPACE);
+            assert_eq!(sp_down.Anonymous.ki.wScan, 0x39);
+            assert_eq!(sp_down.Anonymous.ki.dwFlags, 0);
+            assert_eq!(sp_up.Anonymous.ki.wVk, VK_SPACE);
+            assert_eq!(sp_up.Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+
+            // Multi-char delimiter ", " deletes word + 2 chars and ends with VK_SPACE.
+            let punct_space_fallback =
+                build_spell_replace_plan("потреты", "портреты", ", ", std::ptr::null_mut(), false);
+            assert_eq!(punct_space_fallback.backspaces.len(), (7 + 2) * 2);
+            assert_eq!(
+                punct_space_fallback.step_lens.iter().map(|&n| n as usize).sum::<usize>(),
+                punct_space_fallback.text_inputs.len()
+            );
+            assert_eq!(
+                punct_space_fallback.text_inputs[punct_space_fallback.text_inputs.len() - 2]
+                    .Anonymous
+                    .ki
+                    .wVk,
+                VK_SPACE
+            );
+
+            // Enter delimiter uses VK_RETURN so multiline controls receive a real newline.
+            let enter_plan = build_spell_replace_plan("teh", "the", "\r", std::ptr::null_mut(), false);
+            assert_eq!(enter_plan.backspaces.len(), 8);
+            let ret_down = &enter_plan.text_inputs[enter_plan.text_inputs.len() - 2];
+            let ret_up = &enter_plan.text_inputs[enter_plan.text_inputs.len() - 1];
+            assert_eq!(ret_down.Anonymous.ki.wVk, VK_RETURN);
+            assert_eq!(ret_down.Anonymous.ki.wScan, 0x1C);
+            assert_eq!(ret_up.Anonymous.ki.wVk, VK_RETURN);
+            assert_eq!(ret_up.Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+
+            // Surrogate pair (non-BMP char) encodes into two UTF-16 code units in a single 4-event step.
+            let surrogate = unicode_inputs("𐐀");
+            assert_eq!(surrogate.len(), 4);
+            let units: Vec<u16> = "𐐀".encode_utf16().collect();
+            assert_eq!(units.len(), 2);
+            assert_eq!(surrogate[0].Anonymous.ki.wScan, units[0]);
+            assert_eq!(surrogate[2].Anonymous.ki.wScan, units[1]);
+            assert!(surrogate
+                .iter()
+                .all(|x| x.Anonymous.ki.dwExtraInfo == INJECT_TAG));
+
+            // Discover installed keyboard layouts and verify 100% native VK round-trip (zero KEYEVENTF_UNICODE)
+            // for both Russian (including exact user repro "Иван" / "иван" / "Портреты" / Russian comma!)
+            // and English, under both CapsLock OFF and CapsLock ON.
+            let mut hkls = [std::ptr::null_mut(); 16];
+            let count = GetKeyboardLayoutList(hkls.len() as i32, hkls.as_mut_ptr());
+            let installed = &hkls[..count.max(0) as usize];
+
+            if let Some(&ru_hkl) = installed
+                .iter()
+                .find(|&&h| ((h as usize) & 0xFFFF) == 0x0419)
+            {
+                for caps in [false, true] {
+                    for (old, new, delim) in [
+                        ("Еван", "Иван", " "),
+                        ("еван", "иван", " "),
+                        ("Потреты", "Портреты", " "),
+                        ("привте", "привет", ","),
+                        ("потреты", "портреты", ", "),
+                        ("ошибка", "ошыбка", ", "),
+                        ("ошыбка", "ошибка", "."),
+                        ("ошыбка", "ошибка", ". "),
+                        ("ежик", "ёжик", "!"),
+                        ("Елка", "Ёлка", "?"),
+                        ("жизнь", "Жизнь", "\r"),
+                    ] {
+                        let plan = build_spell_replace_plan(old, new, delim, ru_hkl, caps);
+                        assert!(
+                            !plan.uses_unicode_fallback,
+                            "expected pure native VK plan for RU '{new}{delim}' (caps={caps})"
+                        );
+                        assert_eq!(
+                            plan.backspaces.len(),
+                            (old.chars().count() + delim.chars().count()) * 2
+                        );
+                        assert_eq!(
+                            plan.step_lens.iter().map(|&n| n as usize).sum::<usize>(),
+                            plan.text_inputs.len()
+                        );
+                        if delim.ends_with(' ') {
+                            let sp = &plan.text_inputs[plan.text_inputs.len() - 2];
+                            assert_eq!(sp.Anonymous.ki.wVk, VK_SPACE);
+                        }
+                        let expected = format!("{new}{delim}");
+                        let replayed = replay_text_inputs(&plan.text_inputs, ru_hkl, caps);
+                        assert_eq!(
+                            replayed, expected,
+                            "RU VK round-trip mismatch for '{expected}' (caps={caps})"
+                        );
+                    }
+                }
+            }
+
+            if let Some(&en_hkl) = installed
+                .iter()
+                .find(|&&h| ((h as usize) & 0xFFFF) == 0x0409)
+            {
+                for caps in [false, true] {
+                    for (old, new, delim) in [
+                        ("teh", "the", " "),
+                        ("Recieve", "Receive", ","),
+                        ("Recieve", "Receive", ", "),
+                        ("speling", "spelling", "!"),
+                        ("speling", "spelling", "! "),
+                        ("Helo", "Hello", "\r"),
+                    ] {
+                        let plan = build_spell_replace_plan(old, new, delim, en_hkl, caps);
+                        assert!(
+                            !plan.uses_unicode_fallback,
+                            "expected pure native VK plan for EN '{new}{delim}' (caps={caps})"
+                        );
+                        assert_eq!(
+                            plan.backspaces.len(),
+                            (old.chars().count() + delim.chars().count()) * 2
+                        );
+                        if delim.ends_with(' ') {
+                            let sp = &plan.text_inputs[plan.text_inputs.len() - 2];
+                            assert_eq!(sp.Anonymous.ki.wVk, VK_SPACE);
+                        }
+                        let expected = format!("{new}{delim}");
+                        let replayed = replay_text_inputs(&plan.text_inputs, en_hkl, caps);
+                        assert_eq!(
+                            replayed, expected,
+                            "EN VK round-trip mismatch for '{expected}' (caps={caps})"
+                        );
+                    }
+                }
+
+                // Cross-layout fallback: Cyrillic word while EN layout is active falls back cleanly
+                // without crashing, keeps Space as VK_SPACE, and tags every event.
+                let cross = build_spell_replace_plan("Еван", "Иван", " ", en_hkl, false);
+                assert!(cross.uses_unicode_fallback);
+                assert_eq!(cross.text_inputs[cross.text_inputs.len() - 2].Anonymous.ki.wVk, VK_SPACE);
+                assert!(cross
+                    .text_inputs
+                    .iter()
+                    .all(|x| x.Anonymous.ki.dwExtraInfo == INJECT_TAG));
+            }
+        }
+    }
+    #[test]
+    fn spell_word_tracking_yields_to_triggers_and_exclusions_stay_independent() {
+        let mut sw = SpellWord::default();
+        for c in "привте".chars() {
+            sw.push_char(c, "=");
+        }
+        assert_eq!(sw.take_word().as_deref(), Some("привте"));
+
+        // Template trigger `=` taints the token so spellcheck yields.
+        for c in "=привте".chars() {
+            sw.push_char(c, "=");
+        }
+        assert_eq!(sw.take_word(), None);
+
+        // Punctuation template trigger (e.g. `.` or `..`) taints token at start instead of leaving word untainted,
+        // while normal prose ending in `.` still triggers spellcheck.
+        let spell_cfg = spellcheck::SpellcheckConfig::default();
+        for c in ".привте".chars() {
+            assert_eq!(sw.feed_typed_char(c, ".", &spell_cfg), None);
+        }
+        assert_eq!(sw.feed_typed_char(' ', ".", &spell_cfg), None);
+        for c in "..привте".chars() {
+            assert_eq!(sw.feed_typed_char(c, "..", &spell_cfg), None);
+        }
+        assert_eq!(sw.feed_typed_char(' ', "..", &spell_cfg), None);
+        for c in "привте".chars() {
+            assert_eq!(sw.feed_typed_char(c, ".", &spell_cfg), None);
+        }
+        assert_eq!(
+            sw.feed_typed_char('.', ".", &spell_cfg).as_deref(),
+            Some("привте")
+        );
+
+        // Shift+Enter (mods == 2) must NOT trigger Enter boundary replacement; bare Enter and Space do.
+        assert_eq!(key_boundary_delimiter(0x20, 0), Some(' '));
+        assert_eq!(key_boundary_delimiter(0x20, 2), Some(' '));
+        assert_eq!(key_boundary_delimiter(13, 0), Some('\r'));
+        assert_eq!(key_boundary_delimiter(13, 2), None);
+
+        // Opening punctuation does not taint the upcoming word.
+        for c in "(привте".chars() {
+            sw.push_char(c, "=");
+        }
+        assert_eq!(sw.take_word().as_deref(), Some("привте"));
+
+        // Digits/underscores taint the token; backspacing all the way resets taint.
+        for c in "a1".chars() {
+            sw.push_char(c, "=");
+        }
+        sw.backspace();
+        sw.backspace();
+        for c in "слово".chars() {
+            sw.push_char(c, "=");
+        }
+        assert_eq!(sw.take_word().as_deref(), Some("слово"));
+
+        // Prefix verification for space, punctuation, punctuation+space, and newlines.
+        assert!(prefix_ends_with_word_delimiter("Привет мир ", "мир", " "));
+        assert!(prefix_ends_with_word_delimiter("Привет мир.", "мир", "."));
+        assert!(prefix_ends_with_word_delimiter("Привет мир, ", "мир", ", "));
+        assert!(!prefix_ends_with_word_delimiter("Привет мир,", "мир", ", "));
+        assert!(prefix_ends_with_word_delimiter("Привет мир\r\n", "мир", "\r"));
+        assert!(prefix_ends_with_word_delimiter("Привет мир\n", "мир", "\r"));
+        assert!(!prefix_ends_with_word_delimiter("", "мир", "\r"));
+        assert!(!prefix_ends_with_word_delimiter("Привет мир", "мир", " "));
+        assert!(!prefix_ends_with_word_delimiter("Привет мир", "мир", ""));
+
+        // Independent excluded_apps lists.
+        let mut cfg = AppConfig::default();
+        cfg.text_suggestions.excluded_apps = vec!["editor.exe".into()];
+        assert!(spellcheck::is_excluded_app("code.exe", &cfg.spellcheck));
+        assert!(!is_suggestions_excluded("code.exe", &cfg));
+        assert!(is_suggestions_excluded("editor.exe", &cfg));
+        assert!(!spellcheck::is_excluded_app("editor.exe", &cfg.spellcheck));
+
+        // Popup height sizing across modes.
+        let amb = SpellPopupView {
+            mode: "ambiguous".into(),
+            original: "кют".into(),
+            corrected: None,
+            candidates: vec!["кот".into(), "кит".into()],
+            selected: 0,
+        };
+        assert_eq!(spell_popup_height_css(&amb), 168);
+        assert_eq!(
+            spell_popup_height_css(&SpellPopupView {
+                mode: "corrected".into(),
+                ..amb.clone()
+            }),
+            110
+        );
+        assert_eq!(
+            spell_popup_height_css(&SpellPopupView {
+                mode: "learn".into(),
+                ..amb
+            }),
+            134
+        );
+    }
+    #[test]
+    fn punctuation_delimiter_trailing_space_absorption_keeps_spell_state_alive_once() {
+        for punct in [".", ",", "!", "?", ";", ":"] {
+            assert!(
+                is_bare_punctuation_delimiter(punct),
+                "expected bare punctuation delimiter for {punct:?}"
+            );
+            assert!(
+                !is_bare_punctuation_delimiter(&format!("{punct} ")),
+                "punctuation+space must not count as bare punctuation"
+            );
+        }
+        for non_punct in [" ", "\r", "\n", "", "..", "a", ",a"] {
+            assert!(
+                !is_bare_punctuation_delimiter(non_punct),
+                "unexpected bare punctuation match for {non_punct:?}"
+            );
+        }
+
+        // Hook-level check: only bare Space on the same target while armed preserves READY / SPELL_UNDO_ARMED.
+        assert!(should_absorb_hook_punct_space(
+            VK_SPACE as usize,
+            false,
+            false,
+            0,
+            false,
+            true,
+            true
+        ));
+        assert!(!should_absorb_hook_punct_space(
+            VK_SPACE as usize,
+            false,
+            false,
+            0,
+            false,
+            true,
+            false
+        ));
+        assert!(!should_absorb_hook_punct_space(
+            VK_SPACE as usize,
+            false,
+            false,
+            2,
+            false,
+            true,
+            true
+        ));
+        assert!(!should_absorb_hook_punct_space(
+            VK_SPACE as usize,
+            false,
+            false,
+            0,
+            false,
+            false,
+            true
+        ));
+        assert!(!should_absorb_hook_punct_space(
+            0x41,
+            false,
+            false,
+            0,
+            false,
+            true,
+            true
+        ));
+        assert!(!should_absorb_hook_punct_space(
+            VK_SPACE as usize,
+            true,
+            false,
+            0,
+            false,
+            true,
+            true
+        ));
+
+        // PendingSpell absorbs one trailing space after punctuation, then rejects a second space or other target.
+        let dummy_target = Target {
+            hwnd: 100,
+            focus: 200,
+            process_name: "notepad.exe".into(),
+            el: None,
+            caret: None,
+            native: None,
+            value: None,
+            anchor: None,
+            field: None,
+            terminal: true,
+        };
+        let mut pending = PendingSpell {
+            original: "потреты".into(),
+            delimiter: ",".into(),
+            candidates: vec!["портреты".into()],
+            selected: 0,
+            hwnd: 100,
+            focus: 200,
+            seq: 10,
+            target: dummy_target.clone(),
+        };
+        assert!(!pending.try_absorb_trailing_space(100, 999, 11));
+        assert_eq!(pending.delimiter, ",");
+        assert!(pending.try_absorb_trailing_space(100, 200, 11));
+        assert_eq!(pending.delimiter, ", ");
+        assert_eq!(pending.seq, 11);
+        // Second space must not be absorbed (triggers dismiss in worker).
+        assert!(!pending.try_absorb_trailing_space(100, 200, 12));
+        assert_eq!(pending.delimiter, ", ");
+
+        // Space-triggered PendingSpell never absorbs another space.
+        let mut space_pending = PendingSpell {
+            delimiter: " ".into(),
+            ..pending.clone()
+        };
+        assert!(!space_pending.try_absorb_trailing_space(100, 200, 11));
+
+        // LastCorrection absorbs one trailing space within the 10s undo window, refreshes timestamp and seq_after,
+        // and rejects a second space or expired undo window.
+        let t0 = Instant::now();
+        let mut lc = LastCorrection {
+            original: "ошыбка".into(),
+            corrected: "ошибка".into(),
+            delimiter: ",".into(),
+            hwnd: 100,
+            focus: 200,
+            seq_after: 20,
+            at: t0,
+        };
+        let t1 = t0 + Duration::from_millis(200);
+        assert!(lc.try_absorb_trailing_space(100, 200, 21, t1));
+        assert_eq!(lc.delimiter, ", ");
+        assert_eq!(lc.seq_after, 21);
+        assert_eq!(lc.at, t1);
+        // Second space is rejected so worker disarms undo.
+        assert!(!lc.try_absorb_trailing_space(100, 200, 22, t1 + Duration::from_millis(50)));
+        assert_eq!(lc.delimiter, ", ");
+
+        // Expired undo window (>10s) does not absorb trailing space.
+        let mut expired = LastCorrection {
+            original: "ошыбка".into(),
+            corrected: "ошибка".into(),
+            delimiter: ".".into(),
+            hwnd: 100,
+            focus: 200,
+            seq_after: 30,
+            at: t0,
+        };
+        assert!(!expired.try_absorb_trailing_space(
+            100,
+            200,
+            31,
+            t0 + Duration::from_secs(11),
+        ));
+        assert_eq!(expired.delimiter, ".");
+    }
+    #[test]
+    fn print_screen_does_not_dismiss_or_reset_popup() {
+        let vk = VK_SNAPSHOT as usize;
+        assert!(should_ignore_hook_key(vk));
+        assert!(!should_ignore_hook_key(VK_SPACE as usize));
+        assert!(!should_ignore_hook_key(VK_RETURN as usize));
+        assert!(!should_ignore_hook_key(VK_ESCAPE as usize));
+
+        // VK_SNAPSHOT is never consumed across any popup mode or modifier combination.
+        for mode in [
+            POPUP_NONE,
+            POPUP_SUGGESTIONS,
+            POPUP_SPELL_AMBIGUOUS,
+            POPUP_SPELL_CORRECTED,
+            POPUP_SPELL_LEARN,
+        ] {
+            for m in [0, 1, 2, 4, 8] {
+                assert!(!consume_hook_key(vk, false, false, m, true, true, mode, true));
+                assert!(!consume_hook_key(vk, true, false, m, true, true, mode, true));
+            }
+        }
+
+        // Calling the real WH_KEYBOARD_LL handler with PrintScreen (bare, Alt+, Win+,
+        // key-up, injected) leaves READY, VISIBLE, POPUP_MODE, INPUT_SEQ, and spell
+        // undo/punct flags completely untouched.
+        let prev_enabled = ENABLED.swap(true, SeqCst);
+        let prev_ready = READY.swap(true, SeqCst);
+        let prev_visible = VISIBLE.swap(true, SeqCst);
+        let prev_mode = POPUP_MODE.swap(POPUP_SPELL_AMBIGUOUS, SeqCst);
+        let prev_undo = SPELL_UNDO_ARMED.swap(true, SeqCst);
+        let prev_punct = SPELL_PUNCT_SPACE_ARMED.swap(true, SeqCst);
+        let prev_seq = INPUT_SEQ.load(SeqCst);
+
+        unsafe {
+            for (msg, flags) in [
+                (WM_KEYDOWN as usize, 0u32),
+                (WM_KEYUP as usize, LLKHF_UP),
+                (WM_SYSKEYDOWN as usize, LLKHF_ALTDOWN),
+                (WM_SYSKEYUP as usize, LLKHF_ALTDOWN | LLKHF_UP),
+                (WM_KEYDOWN as usize, LLKHF_INJECTED),
+            ] {
+                let kbd = KBDLLHOOKSTRUCT {
+                    vkCode: VK_SNAPSHOT as u32,
+                    scanCode: 0x37,
+                    flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                };
+                let _ = keyboard(0, msg, &kbd as *const _ as isize);
+                assert!(READY.load(SeqCst), "READY cleared for flags={flags:#x}");
+                assert!(VISIBLE.load(SeqCst), "VISIBLE cleared for flags={flags:#x}");
+                assert_eq!(POPUP_MODE.load(SeqCst), POPUP_SPELL_AMBIGUOUS);
+                assert!(SPELL_UNDO_ARMED.load(SeqCst));
+                assert!(SPELL_PUNCT_SPACE_ARMED.load(SeqCst));
+                assert_eq!(INPUT_SEQ.load(SeqCst), prev_seq);
+            }
+        }
+
+        ENABLED.store(prev_enabled, SeqCst);
+        READY.store(prev_ready, SeqCst);
+        VISIBLE.store(prev_visible, SeqCst);
+        POPUP_MODE.store(prev_mode, SeqCst);
+        SPELL_UNDO_ARMED.store(prev_undo, SeqCst);
+        SPELL_PUNCT_SPACE_ARMED.store(prev_punct, SeqCst);
+    }
+    #[test]
+    fn cross_thread_popup_show_hide_async_never_blocks_owner_thread() {
+        let (hwnd_tx, hwnd_rx) = mpsc::sync_channel::<usize>(1);
+        let (pump_tx, pump_rx) = mpsc::sync_channel::<()>(1);
+        let (done_tx, done_rx) = mpsc::sync_channel::<i32>(1);
+
+        let owner = std::thread::spawn(move || unsafe {
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let title: Vec<u16> = "snipcast-async-hide-test\0".encode_utf16().collect();
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP,
+                -32000,
+                -32000,
+                16,
+                16,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            let _ = hwnd_tx.send(hwnd as usize);
+            // Block without pumping Win32 messages (simulating Tauri setup() or busy UI thread).
+            let _ = pump_rx.recv_timeout(Duration::from_secs(5));
+            let mut msg: MSG = std::mem::zeroed();
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let visible_after = IsWindowVisible(hwnd);
+            DestroyWindow(hwnd);
+            let _ = done_tx.send(visible_after);
+        });
+
+        let hwnd = hwnd_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("owner thread created test HWND") as HWND;
+        let started = Instant::now();
+        show_popup_hwnd_noactivate_async(hwnd);
+        hide_popup_hwnd_async(hwnd);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "cross-thread ShowWindowAsync must return immediately without waiting for owner message pump"
+        );
+        let _ = pump_tx.send(());
+        let visible_after = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("owner thread pumped and reported visibility");
+        assert_eq!(visible_after, 0, "popup HWND must be hidden after queued SW_HIDE");
+        owner.join().unwrap();
     }
 }

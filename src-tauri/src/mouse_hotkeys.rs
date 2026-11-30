@@ -101,6 +101,7 @@ enum Action {
     Preset(String),
     Command(String),
     Suggestions,
+    Spellcheck,
     Capture(&'static str),
 }
 #[derive(Clone)]
@@ -171,6 +172,11 @@ fn bindings(cfg: &AppConfig) -> Result<Vec<Binding>, String> {
         &cfg.text_suggestions.toggle_hotkey,
         SUGGESTIONS,
         Action::Suggestions,
+    )?;
+    add(
+        &cfg.spellcheck.toggle_hotkey,
+        SUGGESTIONS,
+        Action::Spellcheck,
     )?;
     for preset in &cfg.screenshot_presets {
         add(&preset.hotkey, PRESETS, Action::Preset(preset.id.clone()))?;
@@ -356,7 +362,7 @@ mod win {
                 if inner.recording.load(SeqCst)||inner.paused.load(SeqCst)&binding.group!=0{return}
                 let result=match binding.action {
                     Action::Palette=>{crate::show_palette(&main);Ok(())},Action::Screenshot=>crate::start_capture_notify(&main,None),
-                    Action::Preset(id)=>{crate::run_preset_by_id(&main,&id);Ok(())},Action::Command(id)=>crate::commands::execute(&main,&id),Action::Suggestions=>{crate::text_suggestions::toggle(&main);Ok(())},
+                    Action::Preset(id)=>{crate::run_preset_by_id(&main,&id);Ok(())},Action::Command(id)=>crate::commands::execute(&main,&id),Action::Suggestions=>{crate::text_suggestions::toggle(&main);Ok(())},Action::Spellcheck=>{crate::text_suggestions::toggle_spellcheck(&main);Ok(())},
                     Action::Capture(action)=>{for (label,window) in main.webview_windows(){if window.hwnd().ok().is_some_and(|h|h.0 as usize==event.foreground)&&label.starts_with(crate::screenshot::CAPTURE_PREFIX){let _=window.emit("snipcast://capture-mouse-action",serde_json::json!({"action":action,"alt":event.chord.mods&4!=0}));}}Ok(())},
                 };if let Err(error)=result{crate::commands::report(&main,error);}
             }else if inner.recording.load(SeqCst)&&unsafe{GetForegroundWindow() as usize}==inner.settings.load(SeqCst){let _=main.emit_to("settings","snipcast://mouse-hotkey-recorded",event.chord.text());}
@@ -526,6 +532,26 @@ mod tests {
             assert!(select(&list,chord,false,group).is_none());
         }
         cfg.screenshot_hotkey_secondary=cfg.palette_hotkey_secondary.clone();
+        assert!(validate(&cfg).is_err());
+    }
+    #[test]
+    fn spellcheck_mouse_binding_dispatches_pauses_and_checks_conflicts() {
+        let mut cfg = AppConfig::default();
+        cfg.spellcheck.toggle_hotkey = "Alt+Mouse4".into();
+        let list = bindings(&cfg).unwrap();
+        let Shortcut::Mouse(chord) = parse("Alt+Mouse4").unwrap() else {
+            panic!("expected mouse binding");
+        };
+        let binding = select(&list, chord, false, 0).unwrap();
+        assert_eq!(binding.group, SUGGESTIONS);
+        assert!(matches!(binding.action, Action::Spellcheck));
+        assert!(select(&list, chord, false, SUGGESTIONS).is_none());
+
+        cfg.text_suggestions.toggle_hotkey = "Alt+Mouse4".into();
+        assert!(validate(&cfg).is_err());
+        cfg.text_suggestions.toggle_hotkey = "F9".into();
+        cfg.commands.items.get_mut("emoji").unwrap().hotkey = "Alt+Mouse4".into();
+        assert!(crate::commands::validate(&cfg).is_err());
         assert!(validate(&cfg).is_err());
     }
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "snipcast"
-version = "0.37.0"
+version = "0.38.0"
 description = "Snipcast — текстовые шаблоны из трея"
 authors = ["you"]
 edition = "2021"
@@ -107,6 +107,8 @@ windows = { version = "0.61", features = [
   "Graphics_Imaging",
   "Media_Ocr",
   "Storage_Streams",
+  "Win32_Foundation",
+  "Win32_Globalization",
   "Win32_System_Com",
   "Win32_System_Ole",
   "Win32_UI_Accessibility",

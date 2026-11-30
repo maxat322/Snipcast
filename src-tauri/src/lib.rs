@@ -18,6 +18,9 @@ mod mouse_hotkeys;
 mod text_suggestions;
 #[cfg(target_os = "windows")]
 mod suggestions_windows;
+pub mod spellcheck;
+#[cfg(target_os = "windows")]
+pub mod spellcheck_windows;
 
 #[cfg(target_os = "windows")]
 mod paddle;
@@ -121,6 +124,8 @@ fn build_tray_menu(app: &tauri::AppHandle) -> Result<Menu<tauri::Wry>, tauri::Er
     let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
     let suggestions_on = app.state::<Mutex<data::AppConfig>>().lock().map(|c|c.text_suggestions.enabled).unwrap_or(false);
     let suggestions = MenuItem::with_id(app, "suggestions", if suggestions_on {"Подсказки при вводе: включены"} else {"Подсказки при вводе: выключены"}, cfg!(target_os="windows"), None::<&str>)?;
+    let spellcheck_on = app.state::<Mutex<data::AppConfig>>().lock().map(|c|c.spellcheck.enabled).unwrap_or(false);
+    let spellcheck_item = MenuItem::with_id(app, "spellcheck", if spellcheck_on {"Проверка правописания: включена"} else {"Проверка правописания: выключена"}, cfg!(target_os="windows"), None::<&str>)?;
 
     let mut items: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = vec![&show, &screenshot_item, &video_item];
     for item in &preset_items {
@@ -129,6 +134,7 @@ fn build_tray_menu(app: &tauri::AppHandle) -> Result<Menu<tauri::Wry>, tauri::Er
     items.push(&close_pins);
     items.push(&settings);
     items.push(&suggestions);
+    items.push(&spellcheck_item);
     items.push(&quit);
     Menu::with_items(app, &items)
 }
@@ -404,6 +410,7 @@ fn snipcast_save_config(
     let mut incoming = incoming;
     data::migrate_main_palette(&mut incoming);
     text_suggestions::validate(&incoming)?;
+    spellcheck::validate(&incoming)?;
     commands::validate(&incoming)?;
     let mut cfg = state.lock().map_err(|e| e.to_string())?;
     let prev_hotkey = cfg.palette_hotkey.clone();
@@ -458,8 +465,9 @@ fn snipcast_save_config(
         }
     }
 
-    // Validate/register suggestions before persisting: a rejected OS shortcut must not become a saved setting.
-    let suggestions_changed = cfg.text_suggestions != incoming.text_suggestions;
+    // Validate/register suggestions & spellcheck before persisting: a rejected OS shortcut must not become a saved setting.
+    let suggestions_changed =
+        cfg.text_suggestions != incoming.text_suggestions || cfg.spellcheck != incoming.spellcheck;
     let previous_cfg=cfg.clone();
     drop(cfg);
     if suggestions_changed { text_suggestions::prepare(&app, &incoming)?; }
@@ -598,6 +606,15 @@ mod capture_hotkey_tests {
         assert!(validate_capture_action_hotkeys(&cfg).is_err());
         cfg.text_suggestions.toggle_hotkey=cfg.palette_hotkey_secondary.clone();
         assert!(text_suggestions::validate(&cfg).is_err());
+        cfg.text_suggestions.toggle_hotkey="F9".into();
+        cfg.spellcheck.toggle_hotkey=cfg.palette_hotkey_secondary.clone();
+        assert!(spellcheck::validate(&cfg).is_err());
+        cfg.spellcheck.toggle_hotkey=cfg.text_suggestions.toggle_hotkey.clone();
+        assert!(spellcheck::validate(&cfg).is_err());
+        assert!(text_suggestions::validate(&cfg).is_err());
+        cfg.spellcheck.toggle_hotkey="Control+Alt+F11".into();
+        assert!(spellcheck::validate(&cfg).is_ok());
+        assert!(text_suggestions::validate(&cfg).is_ok());
         cfg.commands.items.get_mut("emoji").unwrap().hotkey=cfg.palette_hotkey_secondary.clone();
         assert!(commands::validate(&cfg).is_err());
     }
@@ -1093,6 +1110,221 @@ fn snipcast_ocr_languages() -> Vec<String> {
     ocr::available_languages()
 }
 
+#[tauri::command]
+fn snipcast_spellcheck_status(
+    rt: State<'_, text_suggestions::Runtime>,
+) -> Option<text_suggestions::Status> {
+    #[cfg(target_os = "windows")]
+    {
+        Some(rt.spell_status.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = rt;
+        Some(text_suggestions::Status {
+            supported: false,
+            enabled: false,
+            message: "Проверка правописания доступна в Windows".into(),
+        })
+    }
+}
+
+#[tauri::command]
+fn snipcast_spellcheck_dict_list(app: tauri::AppHandle) -> Vec<String> {
+    let rt = app.state::<text_suggestions::Runtime>();
+    match rt.with_spell_dict(|d| d.reload()) {
+        Ok((words, changed)) => {
+            if changed {
+                text_suggestions::sync_spell_dictionary(&app, words.clone());
+            }
+            words
+        }
+        Err(_) => vec![],
+    }
+}
+
+fn open_spellcheck_file(app: &tauri::AppHandle, path: &Path, err_label: &str) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let path_str = path.to_string_lossy();
+    if app.opener().open_path(path_str.as_ref(), None::<&str>).is_err() {
+        let dir = path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(data::snipcast_base_dir);
+        #[cfg(target_os = "windows")]
+        {
+            std::process::Command::new("explorer")
+                .arg(&dir)
+                .spawn()
+                .map_err(|e| format!("Не удалось открыть {err_label}: {e}"))?;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            app.opener()
+                .open_path(dir.to_string_lossy().as_ref(), None::<&str>)
+                .map_err(|e| format!("Не удалось открыть {err_label}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn snipcast_spellcheck_open_dict(app: tauri::AppHandle) -> Result<String, String> {
+    let path = app
+        .state::<text_suggestions::Runtime>()
+        .with_spell_dict(|d| {
+            d.ensure_file()?;
+            Ok::<_, String>(d.path().to_path_buf())
+        })??;
+    open_spellcheck_file(&app, &path, "файл личного словаря")?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn snipcast_spellcheck_replace_count(app: tauri::AppHandle) -> usize {
+    let rt = app.state::<text_suggestions::Runtime>();
+    match rt.with_spell_replace(|r| {
+        let (count, changed) = r.reload();
+        let rules = changed.then(|| r.rules_map().clone());
+        (count, rules)
+    }) {
+        Ok((count, Some(rules))) => {
+            text_suggestions::sync_spell_replace(&app, rules);
+            count
+        }
+        Ok((count, None)) => count,
+        Err(_) => 0,
+    }
+}
+
+#[tauri::command]
+fn snipcast_spellcheck_open_replace(app: tauri::AppHandle) -> Result<usize, String> {
+    let (path, count, changed_rules) = app
+        .state::<text_suggestions::Runtime>()
+        .with_spell_replace(|r| {
+            r.ensure_file()?;
+            let (count, changed) = r.reload();
+            let rules = changed.then(|| r.rules_map().clone());
+            Ok::<_, String>((r.path().to_path_buf(), count, rules))
+        })??;
+    if let Some(rules) = changed_rules {
+        text_suggestions::sync_spell_replace(&app, rules);
+    }
+    open_spellcheck_file(&app, &path, "файл частых ошибок")?;
+    Ok(count)
+}
+
+#[tauri::command]
+fn snipcast_spellcheck_replace_import(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<usize, String> {
+    let (count, rules) = app
+        .state::<text_suggestions::Runtime>()
+        .with_spell_replace(|r| {
+            let count = r.import_txt(Path::new(&path))?;
+            Ok::<_, String>((count, r.rules_map().clone()))
+        })??;
+    text_suggestions::sync_spell_replace(&app, rules);
+    Ok(count)
+}
+
+#[tauri::command]
+fn snipcast_spellcheck_replace_export(
+    rt: State<'_, text_suggestions::Runtime>,
+    path: String,
+) -> Result<usize, String> {
+    rt.with_spell_replace(|r| r.export_txt(Path::new(&path)))?
+}
+
+#[tauri::command]
+fn snipcast_spellcheck_dict_add(
+    app: tauri::AppHandle,
+    word: String,
+) -> Result<Vec<String>, String> {
+    let words = app
+        .state::<text_suggestions::Runtime>()
+        .with_spell_dict(|d| d.add(&word))??;
+    text_suggestions::sync_spell_dictionary(&app, words.clone());
+    Ok(words)
+}
+
+#[tauri::command]
+fn snipcast_spellcheck_dict_remove(
+    app: tauri::AppHandle,
+    word: String,
+) -> Result<Vec<String>, String> {
+    let words = app
+        .state::<text_suggestions::Runtime>()
+        .with_spell_dict(|d| d.remove(&word))??;
+    text_suggestions::sync_spell_dictionary(&app, words.clone());
+    Ok(words)
+}
+
+#[tauri::command]
+fn snipcast_spellcheck_dict_import(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<Vec<String>, String> {
+    let words = app
+        .state::<text_suggestions::Runtime>()
+        .with_spell_dict(|d| d.import_txt(Path::new(&path)))??;
+    text_suggestions::sync_spell_dictionary(&app, words.clone());
+    Ok(words)
+}
+
+#[tauri::command]
+fn snipcast_spellcheck_dict_export(
+    rt: State<'_, text_suggestions::Runtime>,
+    path: String,
+) -> Result<usize, String> {
+    rt.with_spell_dict(|d| d.export_txt(Path::new(&path)))?
+}
+
+#[tauri::command]
+fn snipcast_spellcheck_freq_info() -> spellcheck::FreqDictInfo {
+    spellcheck::freq_info()
+}
+
+#[tauri::command]
+fn snipcast_spellcheck_freq_reload(app: tauri::AppHandle) -> spellcheck::FreqDictInfo {
+    let info = spellcheck::reload_frequency();
+    let rt = app.state::<text_suggestions::Runtime>();
+    if let Ok((words, _)) = rt.with_spell_dict(|d| d.reload()) {
+        text_suggestions::sync_spell_dictionary(&app, words);
+    }
+    if let Ok(rules) = rt.with_spell_replace(|r| {
+        let _ = r.reload();
+        r.rules_map().clone()
+    }) {
+        text_suggestions::sync_spell_replace(&app, rules);
+    }
+    info
+}
+
+#[tauri::command]
+fn snipcast_spellcheck_open_freq_dir(
+    app: tauri::AppHandle,
+) -> Result<spellcheck::FreqDictInfo, String> {
+    let info = spellcheck::freq_info();
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app;
+        std::process::Command::new("explorer")
+            .arg(&info.dir)
+            .spawn()
+            .map_err(|e| format!("Не удалось открыть папку частотного словаря: {e}"))?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        app.opener()
+            .open_path(&info.dir, None::<&str>)
+            .map_err(|e| format!("Не удалось открыть папку частотного словаря: {e}"))?;
+    }
+    Ok(info)
+}
+
 pub fn run() {
     let context = tauri::generate_context!();
     // Build QA webviews with an explicit path: Tauri's config conversion does not
@@ -1251,6 +1483,7 @@ pub fn run() {
                             let _ = snipcast_open_settings(app.clone());
                         }
                         "suggestions" => text_suggestions::toggle(app),
+                        "spellcheck" => text_suggestions::toggle_spellcheck(app),
                         "quit" => app.exit(0),
                         _ => {}
                     }
@@ -1289,6 +1522,20 @@ pub fn run() {
             text_suggestions::snipcast_suggestions_complete,
             text_suggestions::snipcast_suggestions_hotkeys_pause,
             text_suggestions::snipcast_suggestions_hotkeys_resume,
+            snipcast_spellcheck_status,
+            snipcast_spellcheck_dict_list,
+            snipcast_spellcheck_open_dict,
+            snipcast_spellcheck_dict_add,
+            snipcast_spellcheck_dict_remove,
+            snipcast_spellcheck_dict_import,
+            snipcast_spellcheck_dict_export,
+            snipcast_spellcheck_replace_count,
+            snipcast_spellcheck_open_replace,
+            snipcast_spellcheck_replace_import,
+            snipcast_spellcheck_replace_export,
+            snipcast_spellcheck_freq_info,
+            snipcast_spellcheck_freq_reload,
+            snipcast_spellcheck_open_freq_dir,
             palette_hide, snipcast_palette_blur,
             snipcast_unified_palette_state,
             paste_insert::paste_template,

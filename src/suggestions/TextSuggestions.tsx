@@ -26,7 +26,7 @@ export function TextSuggestions(){
     return()=>{live=false;unlisten?.();mq.removeEventListener("change",changed);};
   },[]);
   useEffect(()=>{
-    if(!view.hits.length||pending)return;
+    if((!view.hits.length&&!view.spell)||pending)return;
     let frame=0;const first=requestAnimationFrame(()=>{frame=requestAnimationFrame(()=>{void invoke("snipcast_suggestions_action",{session:view.session,action:"ready"}).catch(()=>{});});});
     return()=>{cancelAnimationFrame(first);cancelAnimationFrame(frame);};
   },[view,pending]);
@@ -86,8 +86,14 @@ export function TextSuggestions(){
     e.preventDefault();e.stopPropagation();const intent=enterIntent.current;enterIntent.current=null;
     if(!e.nativeEvent.isComposing)void complete(intent.clipboard);
   };
-  return <section className={`text-suggestions${pending?" text-suggestions--form":""}`} aria-label="Быстрая палитра" data-session={view.session} data-placement={view.placement}>
-    <header><span>{pending?"Поля шаблона":"Шаблоны"}</span><span className="text-suggestions__query">{pending?.title??view.query}</span><button type="button" aria-label="Закрыть быструю палитру" disabled={busy} onMouseDown={e=>e.preventDefault()} onClick={()=>action(pending?"cancel-pending":"dismiss")}>×</button></header>
+  const spell=!pending?view.spell??null:null;
+  const spellCandidates=spell?spell.candidates.slice(0,3):[];
+  const spellHeaderTitle=spell?(spell.mode==="corrected"?"Автозамена":spell.mode==="learn"?"Личный словарь":"Правописание"):(pending?"Поля шаблона":"Шаблоны");
+  const spellHeaderQuery=spell?(spell.mode==="corrected"&&spell.corrected?`${spell.original} → ${spell.corrected}`:spell.original):(pending?.title??view.query);
+  const keepFocus=(e:{preventDefault:()=>void})=>e.preventDefault();
+  if(!pending&&!view.hits.length&&!spell)return null;
+  return <section className={`text-suggestions${pending?" text-suggestions--form":""}${spell?` text-suggestions--spell text-suggestions--spell-${spell.mode}`:""}`} aria-label={spell?"Проверка правописания":"Быстрая палитра"} data-session={view.session} data-placement={view.placement}>
+    <header><span>{spellHeaderTitle}</span><span className="text-suggestions__query" title={spellHeaderQuery}>{spellHeaderQuery}</span><button type="button" aria-label={spell?"Закрыть подсказку правописания":"Закрыть быструю палитру"} disabled={busy} onMouseDown={keepFocus} onClick={()=>action(pending?"cancel-pending":"dismiss")}>×</button></header>
     {pending?<form ref={formRef} className="text-suggestions__form" aria-label="Поля шаблона" onSubmit={submit} onKeyDown={keys} onKeyUp={keyUp}>
       <div className="text-suggestions__fields">
         {visibleLabels.map((label,i)=><label key={label} title={label}><span className="text-suggestions__field-label">{label}</span><input autoFocus={i===0} data-bracket-label={label} value={values[label]??""} onChange={e=>setValues(prev=>({...prev,[label]:e.target.value}))} autoComplete="off" spellCheck={false} disabled={busy}/></label>)}
@@ -96,12 +102,35 @@ export function TextSuggestions(){
       </div>
       {pages>1?<div className="text-suggestions__pages"><button type="button" aria-label="Предыдущие поля" disabled={busy||page===0} onClick={()=>setPage(p=>p-1)}>←</button><span>Поля {page*pageSize+1}–{Math.min((page+1)*pageSize,labels.length)} из {labels.length}</span><button type="button" aria-label="Следующие поля" disabled={busy||page>=pages-1} onClick={()=>setPage(p=>p+1)}>→</button></div>:null}
       <div className="text-suggestions__form-actions"><button type="button" disabled={busy} onClick={()=>action("cancel-pending")}>Отмена</button><button type="submit" autoFocus={!labels.length} disabled={busy}>{busy?"Вставка…":"Вставить"}</button></div>
-    </form>:<div role="listbox" aria-label="Найденные шаблоны" aria-activedescendant={view.hits.length?`suggestion-${view.selected}`:undefined}>
+    </form>:spell?(spell.mode==="ambiguous"?<div className="text-suggestions__spell-list" role="listbox" aria-label="Варианты исправления" aria-activedescendant={`spell-option-${spell.selected}`}>
+      {spellCandidates.map((candidate,i)=><button type="button" role="option" id={`spell-option-${i}`} aria-selected={i===spell.selected} key={`${candidate}-${i}`} className={`text-suggestions__spell-row${i===spell.selected?" is-selected":""}`}
+        onMouseDown={keepFocus} onClick={()=>action("spell-choose",i)} title={candidate}>
+        <span className="text-suggestions__spell-word">{candidate}</span>
+        <kbd className="text-suggestions__spell-kbd">Alt+{i+1}</kbd>
+      </button>)}
+      <button type="button" role="option" id={`spell-option-${spellCandidates.length}`} aria-selected={spell.selected===spellCandidates.length}
+        className={`text-suggestions__spell-row text-suggestions__spell-row--dict${spell.selected===spellCandidates.length?" is-selected":""}`}
+        onMouseDown={keepFocus} onClick={()=>action("spell-add-dict")} title={`Добавить «${spell.original}» в словарь`}>
+        <span className="text-suggestions__spell-word">+ Добавить «{spell.original}» в словарь</span>
+        <kbd className="text-suggestions__spell-kbd">Alt+D</kbd>
+      </button>
+    </div>:spell.mode==="corrected"?<div className="text-suggestions__spell-body text-suggestions__spell-body--corrected">
+      <div className="text-suggestions__spell-actions">
+        <button type="button" className="text-suggestions__spell-btn" onMouseDown={keepFocus} onClick={()=>action("spell-undo")}><span>Отменить</span><kbd>⌫</kbd></button>
+        <button type="button" className="text-suggestions__spell-btn" onMouseDown={keepFocus} onClick={()=>action("spell-add-dict")}><span>Добавить в словарь</span><kbd>Alt+D</kbd></button>
+      </div>
+    </div>:<div className="text-suggestions__spell-body text-suggestions__spell-body--learn">
+      <p className="text-suggestions__spell-prompt" title={`Добавить «${spell.original}» в личный словарь?`}>Добавить «{spell.original}» в личный словарь?</p>
+      <div className="text-suggestions__spell-actions">
+        <button type="button" className="text-suggestions__spell-btn text-suggestions__spell-btn--primary" onMouseDown={keepFocus} onClick={()=>action("spell-add-dict")}><span>Добавить в словарь</span><kbd>Alt+D</kbd></button>
+        <button type="button" className="text-suggestions__spell-btn" onMouseDown={keepFocus} onClick={()=>action("dismiss")}><span>Пропустить</span><kbd>Esc</kbd></button>
+      </div>
+    </div>):<div role="listbox" aria-label="Найденные шаблоны" aria-activedescendant={view.hits.length?`suggestion-${view.selected}`:undefined}>
       {view.hits.map((hit,i)=><button type="button" role="option" id={`suggestion-${i}`} aria-selected={i===view.selected} key={hit.id} className={i===view.selected?"is-selected":""}
-        onMouseDown={e=>e.preventDefault()} onClick={()=>action("choose",i)} title={[hit.path,hit.preview].filter(Boolean).join("\n")}>
+        onMouseDown={keepFocus} onClick={()=>action("choose",i)} title={[hit.path,hit.preview].filter(Boolean).join("\n")}>
         <span className="text-suggestions__title">{hit.title||"Без названия"}</span><span className="text-suggestions__preview">{hit.preview}</span>
       </button>)}
     </div>}
-    <footer>{pending?<><span><kbd>Enter</kbd> вставить</span><span><kbd>Esc</kbd> отменить</span></>:<><span><kbd>↑</kbd><kbd>↓</kbd> выбор</span><span><kbd>Enter</kbd> вставить</span><span><kbd>Esc</kbd> закрыть</span></>}</footer>
+    <footer>{pending?<><span><kbd>Enter</kbd> вставить</span><span><kbd>Esc</kbd> отменить</span></>:spell?(spell.mode==="ambiguous"?<><span><kbd>↑</kbd><kbd>↓</kbd> выбор</span><span><kbd>Enter</kbd> вставить</span><span><kbd>Esc</kbd> закрыть</span></>:spell.mode==="corrected"?<><span><kbd>⌫</kbd> отменить с пробелом</span><span><kbd>Alt+D</kbd> в словарь</span><span><kbd>Esc</kbd> скрыть</span></>:<><span><kbd>Alt+D</kbd> добавить</span><span><kbd>Esc</kbd> пропустить</span></>):<><span><kbd>↑</kbd><kbd>↓</kbd> выбор</span><span><kbd>Enter</kbd> вставить</span><span><kbd>Esc</kbd> закрыть</span></>}</footer>
   </section>;
 }

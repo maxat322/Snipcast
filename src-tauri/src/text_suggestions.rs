@@ -62,6 +62,7 @@ pub fn validate(cfg: &AppConfig) -> Result<(), String> {
             cfg.screenshot_save_hotkey.as_str(),
             cfg.screenshot_pin_hotkey.as_str(),
             cfg.screenshot_copy_hotkey.as_str(),
+            cfg.spellcheck.toggle_hotkey.as_str(),
         ]);
     let occupied: Vec<_> = other
         .filter_map(|h| crate::mouse_hotkeys::parse(h.trim()).ok())
@@ -322,6 +323,8 @@ pub struct View {
     pub theme: String,
     pub placement: String,
     pub form: Option<Pending>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spell: Option<crate::spellcheck::SpellPopupView>,
 }
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -338,83 +341,158 @@ pub struct Status {
     pub enabled: bool,
     pub message: String,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToggleHotkeyKind {
+    Suggestions,
+    Spellcheck,
+}
 #[derive(Default)]
 pub struct Runtime {
     pub view: Mutex<View>,
     pub status: Mutex<Status>,
+    pub spell_status: Mutex<Status>,
+    pub spell_dict: Mutex<Option<crate::spellcheck::UserDictionary>>,
+    pub spell_replace: Mutex<Option<crate::spellcheck::CommonTypos>>,
     pub pending: Mutex<Option<Pending>>,
-    pub hotkeys: Mutex<Vec<String>>,
+    pub hotkeys: Mutex<Vec<(ToggleHotkeyKind, String)>>,
     pub hotkeys_paused: Mutex<bool>,
     pub hotkey_error: Mutex<Option<String>>,
+    pub spell_hotkey_error: Mutex<Option<String>>,
     #[cfg(target_os = "windows")]
     pub sender: Mutex<Option<std::sync::mpsc::SyncSender<crate::suggestions_windows::Command>>>,
 }
+impl Runtime {
+    pub fn with_spell_dict<T>(
+        &self,
+        f: impl FnOnce(&mut crate::spellcheck::UserDictionary) -> T,
+    ) -> Result<T, String> {
+        let mut guard = self.spell_dict.lock().map_err(|e| e.to_string())?;
+        let dict = guard.get_or_insert_with(crate::spellcheck::UserDictionary::load);
+        Ok(f(dict))
+    }
+    pub fn with_spell_replace<T>(
+        &self,
+        f: impl FnOnce(&mut crate::spellcheck::CommonTypos) -> T,
+    ) -> Result<T, String> {
+        let mut guard = self.spell_replace.lock().map_err(|e| e.to_string())?;
+        let typos = guard.get_or_insert_with(crate::spellcheck::CommonTypos::load);
+        Ok(f(typos))
+    }
+}
+#[cfg(target_os = "windows")]
+fn register_toggle_hotkey(
+    app: &tauri::AppHandle,
+    kind: ToggleHotkeyKind,
+    value: &str,
+) -> Result<(), String> {
+    let trimmed = value.trim();
+    app.global_shortcut()
+        .on_shortcut(trimmed, move |app, _shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                match kind {
+                    ToggleHotkeyKind::Suggestions => toggle(app),
+                    ToggleHotkeyKind::Spellcheck => toggle_spellcheck(app),
+                }
+            }
+        })
+        .map_err(|e| match kind {
+            ToggleHotkeyKind::Suggestions => format!("Не удалось назначить клавишу подсказок: {e}"),
+            ToggleHotkeyKind::Spellcheck => {
+                format!("Не удалось назначить клавишу проверки правописания: {e}")
+            }
+        })
+}
 pub fn prepare(app: &tauri::AppHandle, cfg: &AppConfig) -> Result<(), String> {
     validate(cfg)?;
+    crate::spellcheck::validate(cfg)?;
     #[cfg(target_os = "windows")]
     {
+        use tauri::Emitter;
         crate::suggestions_windows::start(app, cfg.clone())?;
         let rt = app.state::<Runtime>();
         let mut installed = rt.hotkeys.lock().map_err(|e| e.to_string())?;
-        let requested = [&cfg.text_suggestions.toggle_hotkey];
-        let mut added: Vec<String> = vec![];
-        for value in &requested {
-            if *rt.hotkeys_paused.lock().map_err(|e| e.to_string())? {
-                break;
-            }
-            if value.trim().is_empty() || crate::mouse_hotkeys::is_mouse(value)
-                || installed
-                    .iter()
-                    .any(|x| crate::mouse_hotkeys::parse(x).ok() == crate::mouse_hotkeys::parse(value).ok())
+        let paused = *rt.hotkeys_paused.lock().map_err(|e| e.to_string())?;
+        let requested: Vec<(ToggleHotkeyKind, String)> = if paused {
+            vec![]
+        } else {
+            [
+                (
+                    ToggleHotkeyKind::Suggestions,
+                    cfg.text_suggestions.toggle_hotkey.trim().to_string(),
+                ),
+                (
+                    ToggleHotkeyKind::Spellcheck,
+                    cfg.spellcheck.toggle_hotkey.trim().to_string(),
+                ),
+            ]
+            .into_iter()
+            .filter(|(_, v)| !v.is_empty() && !crate::mouse_hotkeys::is_mouse(v))
+            .collect()
+        };
+        let same_binding = |(ak, av): &(ToggleHotkeyKind, String),
+                            (bk, bv): &(ToggleHotkeyKind, String)| {
+            ak == bk
+                && crate::mouse_hotkeys::parse(av).ok() == crate::mouse_hotkeys::parse(bv).ok()
+        };
+        let removed: Vec<(ToggleHotkeyKind, String)> = installed
+            .iter()
+            .filter(|old| !requested.iter().any(|req| same_binding(old, req)))
+            .cloned()
+            .collect();
+        for (_, old_val) in &removed {
+            let _ = app.global_shortcut().unregister(old_val.as_str());
+        }
+        let mut added: Vec<(ToggleHotkeyKind, String)> = vec![];
+        for (kind, value) in &requested {
+            if installed
+                .iter()
+                .any(|old| same_binding(old, &(*kind, value.clone())))
             {
                 continue;
             }
-            if let Err(e) =
-                app.global_shortcut()
-                    .on_shortcut(value.trim(), move |app, _shortcut, event| {
-                        if event.state == ShortcutState::Pressed {
-                            toggle(app);
-                        }
-                    })
-            {
-                for key in added {
+            if let Err(message) = register_toggle_hotkey(app, *kind, value) {
+                for (_, key) in added {
                     let _ = app.global_shortcut().unregister(key.as_str());
                 }
-                let message = format!("Не удалось назначить клавишу подсказок: {e}");
-                *rt.hotkey_error.lock().map_err(|e| e.to_string())? = Some(message.clone());
-                rt.status.lock().map_err(|e| e.to_string())?.message = message.clone();
+                for (rk, rv) in &removed {
+                    let _ = register_toggle_hotkey(app, *rk, rv);
+                }
+                match kind {
+                    ToggleHotkeyKind::Suggestions => {
+                        *rt.hotkey_error.lock().map_err(|e| e.to_string())? = Some(message.clone());
+                        rt.status.lock().map_err(|e| e.to_string())?.message = message.clone();
+                    }
+                    ToggleHotkeyKind::Spellcheck => {
+                        *rt.spell_hotkey_error.lock().map_err(|e| e.to_string())? =
+                            Some(message.clone());
+                        let mut st = rt.spell_status.lock().map_err(|e| e.to_string())?;
+                        st.supported = true;
+                        st.enabled = cfg.spellcheck.enabled;
+                        st.message = message.clone();
+                        let _ = app.emit("snipcast://spellcheck-status", st.clone());
+                    }
+                }
                 return Err(message);
             }
-            added.push((*value).clone());
+            added.push((*kind, value.clone()));
         }
-        for value in installed.iter().filter(|x| {
-            !requested
-                .iter()
-                .any(|r| crate::mouse_hotkeys::parse(r).ok() == crate::mouse_hotkeys::parse(x).ok())
-        }) {
-            let _ = app.global_shortcut().unregister(value.as_str());
-        }
-        *installed = if *rt.hotkeys_paused.lock().map_err(|e| e.to_string())? {
-            vec![]
-        } else {
-            requested
-                .into_iter()
-                .filter(|x| !x.trim().is_empty())
-                .cloned()
-                .collect()
-        };
+        *installed = requested;
         drop(installed);
         *rt.hotkey_error.lock().map_err(|e| e.to_string())? = None;
+        *rt.spell_hotkey_error.lock().map_err(|e| e.to_string())? = None;
     }
     #[cfg(not(target_os = "windows"))]
     {
-        *app.state::<Runtime>()
-            .status
-            .lock()
-            .map_err(|e| e.to_string())? = Status {
+        let rt = app.state::<Runtime>();
+        *rt.status.lock().map_err(|e| e.to_string())? = Status {
             supported: false,
             enabled: false,
             message: "Подсказки во время ввода доступны в Windows".into(),
+        };
+        *rt.spell_status.lock().map_err(|e| e.to_string())? = Status {
+            supported: false,
+            enabled: false,
+            message: "Проверка правописания доступна в Windows".into(),
         };
     }
     Ok(())
@@ -431,12 +509,33 @@ pub fn configure(app: &tauri::AppHandle, cfg: &AppConfig) {
         crate::suggestions_windows::Command::Configure(cfg.clone()),
     );
 }
+pub fn sync_spell_dictionary(app: &tauri::AppHandle, words: Vec<String>) {
+    use tauri::Emitter;
+    let _ = app.emit("snipcast://spellcheck-dict", &words);
+    #[cfg(target_os = "windows")]
+    crate::suggestions_windows::send(
+        app,
+        crate::suggestions_windows::Command::SyncDictionary(words),
+    );
+}
+pub fn sync_spell_replace(
+    app: &tauri::AppHandle,
+    rules: std::collections::HashMap<String, String>,
+) {
+    use tauri::Emitter;
+    let _ = app.emit("snipcast://spellcheck-replace", rules.len());
+    #[cfg(target_os = "windows")]
+    crate::suggestions_windows::send(
+        app,
+        crate::suggestions_windows::Command::SyncReplace(rules),
+    );
+}
 #[tauri::command]
 pub fn snipcast_suggestions_hotkeys_pause(app: tauri::AppHandle) {
     crate::mouse_hotkeys::pause(&app,crate::mouse_hotkeys::SUGGESTIONS,true);
     let rt = app.state::<Runtime>();
     *rt.hotkeys_paused.lock().unwrap() = true;
-    for key in rt.hotkeys.lock().unwrap().drain(..) {
+    for (_, key) in rt.hotkeys.lock().unwrap().drain(..) {
         let _ = app.global_shortcut().unregister(key.as_str());
     }
 }
@@ -478,6 +577,55 @@ pub fn toggle(app: &tauri::AppHandle) {
     if let Err(e) = result {
         use tauri::Emitter;
         let _ = app.emit("snipcast://suggestions-error", e);
+    }
+}
+pub fn toggle_spellcheck(app: &tauri::AppHandle) {
+    let result = (|| -> Result<(), String> {
+        let config = app.state::<Mutex<AppConfig>>();
+        let lock = config.lock().map_err(|e| e.to_string())?;
+        let previous = lock.clone();
+        let mut next = previous.clone();
+        next.spellcheck.enabled = !next.spellcheck.enabled;
+        drop(lock);
+        crate::spellcheck::validate(&next)?;
+        validate(&next)?;
+        prepare(app, &next)?;
+        if let Err(e) = crate::data::save_config(&next) {
+            let _ = prepare(app, &previous);
+            return Err(e);
+        }
+        *config.lock().map_err(|e| e.to_string())? = next.clone();
+        apply(app, &next)?;
+        crate::refresh_tray_menu(app);
+        use tauri::Emitter;
+        let _ = app.emit("snipcast://spellcheck-config", &next.spellcheck);
+        let status = app
+            .state::<Runtime>()
+            .spell_status
+            .lock()
+            .map(|mut s| {
+                s.supported = cfg!(target_os = "windows");
+                s.enabled = next.spellcheck.enabled;
+                s.clone()
+            })
+            .unwrap_or_else(|_| Status {
+                supported: cfg!(target_os = "windows"),
+                enabled: next.spellcheck.enabled,
+                message: String::new(),
+            });
+        let _ = app.emit("snipcast://spellcheck-status", status);
+        Ok(())
+    })();
+    if let Err(e) = result {
+        use tauri::Emitter;
+        let _ = app.emit(
+            "snipcast://spellcheck-status",
+            Status {
+                supported: cfg!(target_os = "windows"),
+                enabled: false,
+                message: e,
+            },
+        );
     }
 }
 #[tauri::command]
@@ -715,5 +863,39 @@ mod tests {
         assert!(!has_fields("[] [ ]"));
         assert!(backspace_safe("/Прив"));
         assert!(!backspace_safe("e\u{0301}"));
+    }
+    #[test]
+    fn spellcheck_hotkey_conflicts_and_view_serialization() {
+        let mut cfg = AppConfig::default();
+        cfg.text_suggestions.toggle_hotkey = "F9".into();
+        cfg.spellcheck.toggle_hotkey = "F9".into();
+        assert!(validate(&cfg).is_err());
+        assert!(crate::spellcheck::validate(&cfg).is_err());
+
+        cfg.spellcheck.toggle_hotkey = "Control+Alt+S".into();
+        assert!(validate(&cfg).is_ok());
+        assert!(crate::spellcheck::validate(&cfg).is_ok());
+
+        cfg.text_suggestions.toggle_hotkey = "Control+Alt+S".into();
+        assert!(validate(&cfg).is_err());
+        assert!(crate::spellcheck::validate(&cfg).is_err());
+
+        let empty_view = View::default();
+        let json = serde_json::to_value(&empty_view).unwrap();
+        assert!(json.get("spell").is_none());
+
+        let spell_view = View {
+            spell: Some(crate::spellcheck::SpellPopupView {
+                mode: "ambiguous".into(),
+                original: "кют".into(),
+                corrected: None,
+                candidates: vec!["кот".into(), "кит".into()],
+                selected: 0,
+            }),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&spell_view).unwrap();
+        assert_eq!(json["spell"]["mode"], "ambiguous");
+        assert_eq!(json["spell"]["original"], "кют");
     }
 }

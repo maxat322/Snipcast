@@ -20,6 +20,7 @@ import {CaptureActionHotkeyField} from "./components/CaptureActionHotkeyField";
 import {ClearHotkeyButton} from "./components/ClearHotkeyButton";
 import {TemplateGroupTabs} from "./components/TemplateGroupTabs";
 import {SuggestionsSettings} from "./suggestions/SuggestionsSettings";
+import {SpellcheckSettings} from "./suggestions/SpellcheckSettings";
 import { createHotkeyRecorder, tauriHotkeyToDisplay } from "./hotkeyFormat";
 import type {
   AppConfig,
@@ -745,11 +746,14 @@ export function SettingsApp() {
   }, [loadAll]);
 
   useEffect(()=>{
-    let live=true,off:(()=>void)|undefined;
+    let live=true,off:(()=>void)|undefined,offSpell:(()=>void)|undefined;
     void listen<NonNullable<AppConfig["textSuggestions"]>>("snipcast://suggestions-config",e=>{
       if(live)setConfig(current=>current?{...current,textSuggestions:e.payload}:current);
     }).then(fn=>{if(live)off=fn;else fn();}).catch(()=>{});
-    return()=>{live=false;off?.();};
+    void listen<NonNullable<AppConfig["spellcheck"]>>("snipcast://spellcheck-config",e=>{
+      if(live)setConfig(current=>current?{...current,spellcheck:e.payload}:current);
+    }).then(fn=>{if(live)offSpell=fn;else fn();}).catch(()=>{});
+    return()=>{live=false;off?.();offSpell?.();};
   },[]);
 
   useEffect(() => {
@@ -2091,12 +2095,25 @@ export function SettingsApp() {
                   try{await saveConfig(next);setConfig(current=>current?{...current,[field]:value}:current);}catch(err){showError(err);}
                 }}/>):null}
               </div>
-              {config?<SuggestionsSettings value={config.textSuggestions} onSave={async textSuggestions=>{
-                const current=configRef.current;if(!current)return;
-                await saveConfig({...current,textSuggestions});
-                setConfig(prev=>prev?{...prev,textSuggestions}:prev);
-              }}/>:null}
             </div>
+            {config?(
+              <div className="settings__group">
+                <SuggestionsSettings value={config.textSuggestions} onSave={async textSuggestions=>{
+                  const current=configRef.current;if(!current)return;
+                  await saveConfig({...current,textSuggestions});
+                  setConfig(prev=>prev?{...prev,textSuggestions}:prev);
+                }}/>
+              </div>
+            ):null}
+            {config?(
+              <div className="settings__group">
+                <SpellcheckSettings value={config.spellcheck} onSave={async spellcheck=>{
+                  const current=configRef.current;if(!current)return;
+                  await saveConfig({...current,spellcheck});
+                  setConfig(prev=>prev?{...prev,spellcheck}:prev);
+                }}/>
+              </div>
+            ):null}
           </div>
         ) : null}
 

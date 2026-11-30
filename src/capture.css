@@ -368,6 +368,7 @@ html.pin-root #root {
 
 @media (prefers-reduced-motion: reduce) {
   .capture--presented { transition: none; }
+  .capture__toolbar-grip { transition: none; }
   .capture__dim--selection,
   .capture__selection-reveal,
   .capture__frame,
@@ -435,6 +436,49 @@ html.pin-root #root {
   background: #1b1b1f;
   border: 1px solid #3a3a44;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+}
+
+.capture__toolbar.is-dragging {
+  border-color: rgba(81, 100, 242, 0.65);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.6);
+}
+
+.capture--toolbar-dragging,
+.capture--toolbar-dragging * {
+  cursor: grabbing !important;
+}
+
+.capture__toolbar-grip {
+  flex: 0 0 auto;
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  min-height: 44px;
+  margin-inline-end: 2px;
+  border-radius: 8px;
+  color: rgba(174, 176, 190, 0.55);
+  cursor: grab;
+  touch-action: none;
+  transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+
+.capture__toolbar-grip:hover {
+  background: rgba(81, 100, 242, 0.14);
+  color: #e8e8ec;
+}
+
+.capture__toolbar-grip:active,
+.capture__toolbar-grip.is-dragging {
+  background: rgba(81, 100, 242, 0.26);
+  color: #cdd3fb;
+  cursor: grabbing;
+}
+
+.capture__toolbar-grip:focus-visible {
+  outline: 2px solid #5164f2;
+  outline-offset: 1px;
 }
 
 .capture__btn {
@@ -720,6 +764,26 @@ html.pin-root #root {
 
 .capture[data-capture-theme="light"] .capture__toolbar-sep {
   background: #ccd3de;
+}
+
+.capture[data-capture-theme="light"] .capture__toolbar.is-dragging {
+  border-color: rgba(81, 100, 242, 0.55);
+  box-shadow: 0 14px 36px rgba(28, 39, 62, 0.24);
+}
+
+.capture[data-capture-theme="light"] .capture__toolbar-grip {
+  color: rgba(88, 100, 119, 0.52);
+}
+
+.capture[data-capture-theme="light"] .capture__toolbar-grip:hover {
+  background: rgba(81, 100, 242, 0.1);
+  color: #2c3544;
+}
+
+.capture[data-capture-theme="light"] .capture__toolbar-grip:active,
+.capture[data-capture-theme="light"] .capture__toolbar-grip.is-dragging {
+  background: rgba(81, 100, 242, 0.18);
+  color: #31409e;
 }
 
 .capture[data-capture-theme="light"] .capture__opts-title,
