@@ -2,8 +2,15 @@ import {useEffect,useRef,useState} from "react";
 import {invoke} from "@tauri-apps/api/core";
 import {listen} from "@tauri-apps/api/event";
 import {open,save} from "@tauri-apps/plugin-dialog";
-import {DEFAULT_SPELLCHECK,type SpellcheckConfig} from "../types";
+import {DEFAULT_SPELLCHECK,type SpellcheckConfig,type SpellcheckEngine} from "../types";
 import "./suggestions.css";
+
+const ENGINES:{value:SpellcheckEngine;label:string;hint:string}[]=[
+  {value:"windows",label:"Windows",hint:"Встроенная служба проверки правописания Windows."},
+  {value:"hunspell",label:"Hunspell",hint:"Офлайн-словари Hunspell (RU + EN) с морфологией и суффиксами."},
+  {value:"symspell",label:"SymSpell",hint:"Быстрый индекс SymSpell по частотному словарю и основам (до 2 опечаток)."},
+  {value:"hybrid",label:"Гибрид",hint:"Морфология Hunspell плюс объединение вариантов Hunspell и SymSpell."},
+];
 
 const TRIGGERS=[
   {key:"triggerSpace",label:"Пробел"},
@@ -295,6 +302,22 @@ export function SpellcheckSettings({value,onSave}:{value?:SpellcheckConfig;onSav
     </div>
     {isMac?<p className="settings__screenshot-muted">Доступно в Windows.</p>:null}
     {cfg.enabled?<div className="suggestions-settings__details">
+      <div className="settings__option settings__option--stack spellcheck-settings__engine">
+        <span className="settings__option-label" id="spellcheck-engine-label">Движок проверки</span>
+        <div className="settings__segment-row" role="radiogroup" aria-labelledby="spellcheck-engine-label">
+          {ENGINES.map(({value,label})=>{
+            const active=(cfg.engine??"windows")===value;
+            return <button key={value} type="button" role="radio" aria-checked={active}
+              className={`settings__seg${active?" is-active":""}`}
+              disabled={saving||isMac}
+              onClick={()=>{if(!active)void patch({engine:value});}}>{label}</button>;
+          })}
+        </div>
+        <p className="settings__screenshot-muted">
+          {(ENGINES.find(e=>e.value===(cfg.engine??"windows"))??ENGINES[0]).hint}
+        </p>
+      </div>
+
       <div className="settings__option settings__option--stack spellcheck-settings__triggers">
         <span className="settings__option-label" id="spellcheck-triggers-label">Триггеры проверки</span>
         <div className="settings__segment-row" role="group" aria-labelledby="spellcheck-triggers-label">

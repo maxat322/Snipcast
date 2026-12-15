@@ -35,7 +35,7 @@ BRIDGE=r"""({png,label,theme,holdImage})=>{
   if(command==='snipcast_pin_update'){if(qa.failSave)throw Error('Controlled save failure');qa.updated.push(args.png);return}
   if(command==='snipcast_capture_copy'){qa.copied.push(args.png);return}
   if(command==='snipcast_pin_menu'||command==='snipcast_pin_regions')return;
-  if(command==='snipcast_pin_menu_action'){if(qa.failMenu)throw Error('Controlled menu failure');return}
+  if(command==='snipcast_pin_menu_action'){if(qa.holdMenu)return new Promise((resolve,reject)=>{qa.finishMenu=(err)=>err?reject(err):resolve()});if(qa.failMenu)throw typeof qa.failMenu==='string'?qa.failMenu:Error('Controlled menu failure');return}
   if(command==='plugin:window|set_size'||command==='plugin:window|set_position'||command==='plugin:window|set_focus')return;
   if(command==='plugin:window|outer_position')return {x:qa.geometry.x,y:qa.geometry.y};
   if(command==='plugin:window|outer_size')return {width:qa.geometry.width,height:qa.geometry.height};
@@ -84,14 +84,26 @@ with sync_playwright() as p:
     page.evaluate('qa.releaseImage()');page.wait_for_function('qa.readyImage?.complete&&qa.readyImage.width===640')
     assert not errors,errors;page.close();results.append('delayed PNG: transparent loading, first show only after decoded image')
     page,errors=fixture(browser,label='pinmenu')
-    expect(page.get_by_role('button')).to_have_count(4)
+    expect(page.get_by_role('button')).to_have_count(5)
+    expect(page.locator('.pinmenu__item svg')).to_have_count(5)
     page.get_by_role('button',name='Копировать',exact=True).click()
     assert page.evaluate("qa.calls.some(c=>c.command==='snipcast_pin_menu_action'&&c.args.action==='copy')")
+    page.evaluate('qa.holdMenu=true')
+    page.get_by_role('button',name='Распознать',exact=True).click()
+    expect(page.get_by_role('button',name='Распознавание…',exact=True)).to_be_disabled()
+    assert page.evaluate("qa.calls.some(c=>c.command==='snipcast_pin_menu_action'&&c.args.action==='ocr')")
+    page.evaluate("qa.holdMenu=false;qa.finishMenu('Текст не найден')")
+    expect(page.get_by_role('alert')).to_contain_text('Текст не найден')
     page.get_by_role('button',name='Аннотировать',exact=True).click()
     assert page.evaluate("qa.calls.some(c=>c.command==='snipcast_pin_menu_action'&&c.args.action==='annotate')")
     page.evaluate('qa.failMenu=true');page.get_by_role('button',name='Копировать',exact=True).click()
     expect(page.get_by_role('alert')).to_be_visible()
-    assert not errors,errors;page.close();results.append('menu copy/annotate dispatch and error')
+    assert not errors,errors;page.close();results.append('menu copy/ocr/annotate dispatch, loading and error')
+    page,errors=fixture(browser)
+    page.locator('.pin__shot').wait_for()
+    page.evaluate("qa.emit('snipcast://pin-status',{kind:'ok',text:'Текст скопирован'})")
+    expect(page.get_by_role('status')).to_contain_text('Текст скопирован')
+    assert not errors,errors;page.close();results.append('pin status toast on OCR success')
     for theme in ('dark','light'):
         for scale in (1,1.5,2):
             page,errors=fixture(browser,theme,scale)

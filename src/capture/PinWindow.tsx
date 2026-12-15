@@ -11,6 +11,7 @@ import { isDemoMode } from "./demo";
 import { CaptureOverlay } from "./CaptureOverlay";
 import { waitForPinPaint,type PinEditGeometry } from "./pinGeometry";
 import { PinMenuWindow, type PinMenuAction } from "./PinMenuWindow";
+import { drawShape, type DrawShape, type Pt } from "./shapes";
 import "../capture.css";
 
 type PinInfo = {
@@ -31,6 +32,31 @@ const MAX_SCALE = 8;
 const ZOOM_STEP = 1.1;
 const DOUBLE_CLICK_MS = 500; // как двойной клик в Windows по умолчанию
 const CLICK_SLOP_PX = 6; // курсор между кликами не должен уйти дальше этого
+const RMB_DRAW_THRESHOLD_PX = 5; // порог начала рисования линии зажатым ПКМ
+const QUICK_LINE_COLOR = "#ff4d4d";
+const QUICK_LINE_THICKNESS = 4;
+const MAX_QUICK_UNDO = 30;
+
+function snapLineAngle(start: Pt, end: Pt): Pt {
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 0.001) return end;
+  const angle = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+  return { x: start.x + Math.cos(angle) * dist, y: start.y + Math.sin(angle) * dist };
+}
+
+type RmbLineDrag = {
+  pointerId: number;
+  start: Pt;
+  rawEnd: Pt;
+  end: Pt;
+  active: boolean;
+  shift: boolean;
+  rect: { left: number; top: number; width: number; height: number };
+};
+
+type QuickSnapshot = { url: string; png: string };
 
 // Демо-режим: кадра из бэкенда нет, окно условное
 const DEMO_SIZE = { w: 640, h: 400 };
@@ -82,13 +108,18 @@ type EdgeDrag = {
  */
 export function PinWindow() {
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const shotRef = useRef<HTMLImageElement | null>(null);
+  const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const demo = isDemoMode();
 
   const [url, setUrl] = useState<string | null>(null);
   const [edge, setEdge] = useState<EdgeDir | null>(null);
+  const [rmbDrawing, setRmbDrawing] = useState(false);
   const [annotationSource, setAnnotationSource] = useState<string | null>(null);
   const [demoMenu, setDemoMenu] = useState(false);
   const [error, setError] = useState("");
+  const [statusToast, setStatusToast] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  const statusTimerRef = useRef<number | null>(null);
   const [selected,setSelected]=useState(true);
   const selectionRevisionRef=useRef(0);
   const selectedListenerRef=useRef<Promise<()=>void>|null>(null);
@@ -114,8 +145,130 @@ export function PinWindow() {
   // приходит. Считаем клики сами, по экранным координатам курсора: если
   // между нажатиями окно реально перетащили, координаты разойдутся.
   const lastPressRef = useRef<{ t: number; x: number; y: number } | null>(null);
+  const rmbDrawRef = useRef<RmbLineDrag | null>(null);
+  const suppressContextMenuRef = useRef(false);
+  const quickUndoRef = useRef<QuickSnapshot[]>([]);
+  const quickRedoRef = useRef<QuickSnapshot[]>([]);
+  const currentPngRef = useRef<string | null>(null);
   const demoRef = useRef(demo);
   demoRef.current = demo;
+
+  const clearPreviewCanvas = useCallback(() => {
+    const c = previewCanvasRef.current;
+    if (!c) return;
+    const ctx = c.getContext("2d");
+    ctx?.clearRect(0, 0, c.width, c.height);
+  }, []);
+
+  const renderPreviewLine = useCallback((d: RmbLineDrag) => {
+    const c = previewCanvasRef.current;
+    if (!c) return;
+    const dpr = window.devicePixelRatio || 1;
+    const cw = Math.max(1, Math.round(d.rect.width * dpr));
+    const ch = Math.max(1, Math.round(d.rect.height * dpr));
+    if (c.width !== cw) c.width = cw;
+    if (c.height !== ch) c.height = ch;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, cw, ch);
+    const shape: DrawShape = {
+      id: 0,
+      kind: "line",
+      color: QUICK_LINE_COLOR,
+      thickness: QUICK_LINE_THICKNESS,
+      opacity: 1,
+      p1: d.start,
+      p2: d.end,
+    };
+    drawShape(ctx, shape, dpr);
+  }, []);
+
+  const cancelRmbDraw = useCallback(() => {
+    const d = rmbDrawRef.current;
+    if (!d) return false;
+    rmbDrawRef.current = null;
+    if (d.active) suppressContextMenuRef.current = true;
+    try {
+      if (rootRef.current?.hasPointerCapture(d.pointerId)) {
+        rootRef.current.releasePointerCapture(d.pointerId);
+      }
+    } catch {
+      /* ignore */
+    }
+    clearPreviewCanvas();
+    setRmbDrawing(false);
+    return d.active;
+  }, [clearPreviewCanvas]);
+
+  const bakeQuickLine = useCallback(async (d: RmbLineDrag) => {
+    const img = shotRef.current;
+    const origW = img?.naturalWidth || origRef.current?.w || DEMO_SIZE.w;
+    const origH = img?.naturalHeight || origRef.current?.h || DEMO_SIZE.h;
+    if (d.rect.width <= 0 || d.rect.height <= 0 || origW <= 0 || origH <= 0) return;
+    const canvas = document.createElement("canvas");
+    canvas.width = origW;
+    canvas.height = origH;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    if (img && img.complete && img.naturalWidth > 0) {
+      ctx.drawImage(img, 0, 0, origW, origH);
+    } else if (demoRef.current) {
+      ctx.fillStyle = "#262632";
+      ctx.fillRect(0, 0, origW, origH);
+    } else {
+      return;
+    }
+    const prevUrl = urlRef.current ?? canvas.toDataURL("image/png");
+    const prevPng = currentPngRef.current ?? canvas.toDataURL("image/png").split(",")[1] ?? "";
+    const sx = origW / d.rect.width;
+    const sy = origH / d.rect.height;
+    const lineScale = (sx + sy) / 2;
+    const shape: DrawShape = {
+      id: 0,
+      kind: "line",
+      color: QUICK_LINE_COLOR,
+      thickness: QUICK_LINE_THICKNESS * lineScale,
+      opacity: 1,
+      p1: { x: d.start.x * sx, y: d.start.y * sy },
+      p2: { x: d.end.x * sx, y: d.end.y * sy },
+    };
+    drawShape(ctx, shape, 1);
+    const dataUrl = canvas.toDataURL("image/png");
+    const png = dataUrl.split(",")[1] ?? "";
+    if (!png) return;
+    quickUndoRef.current.push({ url: prevUrl, png: prevPng });
+    if (quickUndoRef.current.length > MAX_QUICK_UNDO) quickUndoRef.current.shift();
+    quickRedoRef.current = [];
+    currentPngRef.current = png;
+    setUrl(dataUrl);
+    if (!demoRef.current) {
+      try {
+        await invoke("snipcast_pin_update", { png });
+      } catch (e) {
+        console.error("[Snipcast] quick pin line update:", e);
+        setError(String(e));
+      }
+    }
+  }, []);
+
+  const applyQuickHistory = useCallback((direction: "undo" | "redo") => {
+    const source = direction === "undo" ? quickUndoRef.current : quickRedoRef.current;
+    const target = direction === "undo" ? quickRedoRef.current : quickUndoRef.current;
+    const next = source.pop();
+    if (!next) return false;
+    if (urlRef.current && currentPngRef.current) {
+      target.push({ url: urlRef.current, png: currentPngRef.current });
+      if (target.length > MAX_QUICK_UNDO) target.shift();
+    }
+    currentPngRef.current = next.png;
+    setUrl(next.url);
+    if (!demoRef.current && next.png) {
+      void invoke("snipcast_pin_update", { png: next.png }).catch((e) =>
+        console.error("[Snipcast] quick pin undo/redo:", e),
+      );
+    }
+    return true;
+  }, []);
 
   const beginAnnotation = useCallback(async () => {
     if (editingRef.current) return;
@@ -150,6 +303,9 @@ export function PinWindow() {
     try {
       if (png) {
         if (!demoRef.current) await invoke("snipcast_pin_update", { png });
+        currentPngRef.current = png;
+        quickUndoRef.current = [];
+        quickRedoRef.current = [];
         setUrl(`data:image/png;base64,${png}`);
       }
       const geometry=originalGeometryRef.current;
@@ -174,11 +330,34 @@ export function PinWindow() {
     return()=>{cancelled=true;};
   },[pinFrame,annotationSource,url]);
 
+  const showStatusToast = useCallback((kind: "ok" | "error", text: string) => {
+    if (statusTimerRef.current != null) window.clearTimeout(statusTimerRef.current);
+    setStatusToast({ kind, text });
+    statusTimerRef.current = window.setTimeout(() => {
+      statusTimerRef.current = null;
+      setStatusToast(null);
+    }, kind === "error" ? 3200 : 2000);
+  }, []);
+
+  useEffect(() => () => {
+    if (statusTimerRef.current != null) window.clearTimeout(statusTimerRef.current);
+  }, []);
+
   useEffect(() => {
     if (demo) return;
     const un = getCurrentWindow().listen("snipcast://pin-annotate", () => { void beginAnnotation(); });
     return () => { void un.then(f => f()); };
   }, [demo, beginAnnotation]);
+
+  useEffect(() => {
+    if (demo) return;
+    const un = getCurrentWindow().listen<{ kind?: "ok" | "error"; text?: string }>("snipcast://pin-status", (e) => {
+      const text = e.payload?.text?.trim();
+      if (!text) return;
+      showStatusToast(e.payload?.kind === "error" ? "error" : "ok", text);
+    });
+    return () => { void un.then(f => f()); };
+  }, [demo, showStatusToast]);
 
   useEffect(()=>{
     if(demo)return;
@@ -294,12 +473,34 @@ export function PinWindow() {
     return()=>{cancelled=true;};
   },[demo,url]);
 
-  // Клавиатура: стрелки двигают окно (Shift — ×10), Esc закрывает (сначала меню)
+  // Клавиатура: стрелки двигают окно (Shift — ×10), Ctrl+Z/Shift+Z — отмена/повтор быстрой линии, Esc закрывает
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (editingRef.current) return;
+      if (e.key === "Shift" && rmbDrawRef.current?.active) {
+        const d = rmbDrawRef.current;
+        d.shift = true;
+        d.end = snapLineAngle(d.start, d.rawEnd);
+        renderPreviewLine(d);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        if (e.code === "KeyZ") {
+          if (applyQuickHistory(e.shiftKey ? "redo" : "undo")) {
+            e.preventDefault();
+          }
+          return;
+        }
+        if (e.code === "KeyY") {
+          if (applyQuickHistory("redo")) {
+            e.preventDefault();
+          }
+          return;
+        }
+      }
       if (e.key === "Escape") {
         e.preventDefault();
+        if (cancelRmbDraw()) return;
         if (menuRef.current) { setDemoMenu(false); return; }
         closePin();
         return;
@@ -311,9 +512,21 @@ export function PinWindow() {
       e.preventDefault();
       void moveBy(dx, dy);
     };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === "Shift" && rmbDrawRef.current?.active) {
+        const d = rmbDrawRef.current;
+        d.shift = false;
+        d.end = d.rawEnd;
+        renderPreviewLine(d);
+      }
+    };
     window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [closePin, moveBy]);
+    window.addEventListener("keyup", onKeyUp, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("keyup", onKeyUp, true);
+    };
+  }, [closePin, moveBy, cancelRmbDraw, renderPreviewLine, applyQuickHistory]);
 
   // Колесо — масштаб (нативный слушатель: React вешает wheel пассивно)
   useEffect(() => {
@@ -403,13 +616,103 @@ export function PinWindow() {
     };
   }, []);
 
-  // Мышь: СКМ — закрыть; граница/угол — пропорциональный размер; снимок — перенос
+  // Быстрое рисование линии зажатым ПКМ прямо поверх закрепа.
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => {
+      const d = rmbDrawRef.current;
+      if (!d || d.pointerId !== e.pointerId) return;
+      const rawEnd = {
+        x: clamp(e.clientX - d.rect.left, 0, d.rect.width),
+        y: clamp(e.clientY - d.rect.top, 0, d.rect.height),
+      };
+      d.rawEnd = rawEnd;
+      d.shift = e.shiftKey;
+      if (!d.active && Math.hypot(rawEnd.x - d.start.x, rawEnd.y - d.start.y) >= RMB_DRAW_THRESHOLD_PX) {
+        d.active = true;
+        suppressContextMenuRef.current = true;
+        setRmbDrawing(true);
+        setEdge(null);
+      }
+      if (d.active) {
+        d.end = d.shift ? snapLineAngle(d.start, rawEnd) : rawEnd;
+        renderPreviewLine(d);
+      }
+    };
+    const onUp = (e: PointerEvent) => {
+      const d = rmbDrawRef.current;
+      if (!d || d.pointerId !== e.pointerId) return;
+      rmbDrawRef.current = null;
+      try {
+        if (rootRef.current?.hasPointerCapture(d.pointerId)) {
+          rootRef.current.releasePointerCapture(d.pointerId);
+        }
+      } catch {
+        /* ignore */
+      }
+      clearPreviewCanvas();
+      setRmbDrawing(false);
+      if (d.active) {
+        suppressContextMenuRef.current = true;
+        window.setTimeout(() => { suppressContextMenuRef.current = false; }, 120);
+        if (e.type === "pointerup") {
+          void bakeQuickLine(d);
+        }
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+  }, [renderPreviewLine, clearPreviewCanvas, bakeQuickLine]);
+
+  // Мышь: СКМ — закрыть; ПКМ (зажатый) — линия; граница/угол — размер; снимок — перенос
   const onRootMouseDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest(".pin__menu, .pin__error")) return;
     if (menuRef.current) { setDemoMenu(false); e.preventDefault(); return; }
     if (e.button === 1) {
       e.preventDefault();
       closePin();
+      return;
+    }
+    if (e.button === 2) {
+      const surface = (shotRef.current ?? rootRef.current?.querySelector(".pin__demo"))?.getBoundingClientRect();
+      if (!surface || surface.width <= 0 || surface.height <= 0) return;
+      if (
+        e.clientX < surface.left ||
+        e.clientX > surface.right ||
+        e.clientY < surface.top ||
+        e.clientY > surface.bottom
+      ) {
+        return;
+      }
+      suppressContextMenuRef.current = false;
+      const start = {
+        x: clamp(e.clientX - surface.left, 0, surface.width),
+        y: clamp(e.clientY - surface.top, 0, surface.height),
+      };
+      rmbDrawRef.current = {
+        pointerId: e.pointerId,
+        start,
+        rawEnd: start,
+        end: start,
+        active: false,
+        shift: e.shiftKey,
+        rect: {
+          left: surface.left,
+          top: surface.top,
+          width: surface.width,
+          height: surface.height,
+        },
+      };
+      try {
+        rootRef.current?.setPointerCapture(e.pointerId);
+      } catch {
+        /* ignore */
+      }
       return;
     }
     if (e.button !== 0) return;
@@ -478,6 +781,7 @@ export function PinWindow() {
 
   // Курсоры у границ и углов
   const onRootMouseMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (rmbDrawRef.current?.active) return;
     const dir = edgeAt(e.clientX, e.clientY);
     setEdge((prev) => (prev === dir ? prev : dir));
   };
@@ -486,6 +790,10 @@ export function PinWindow() {
     setDemoMenu(false);
     if (action === "annotate") void beginAnnotation();
     else if (action === "copy") console.log("[demo] snipcast_pin_copy");
+    else if (action === "ocr") {
+      console.log("[demo] snipcast_pin_ocr");
+      showStatusToast("ok", "Текст скопирован");
+    }
     else closePin();
   };
 
@@ -501,7 +809,7 @@ export function PinWindow() {
   return (
     <div
       ref={rootRef}
-      className={`pin${selected?" pin--selected":""}${edge ? ` pin--edge-${edge}` : ""}`}
+      className={`pin${selected?" pin--selected":""}${rmbDrawing ? " pin--drawing" : edge ? ` pin--edge-${edge}` : ""}`}
       style={{padding:pad,boxSizing:"border-box"}}
       onPointerDown={onRootMouseDown}
       onPointerMove={onRootMouseMove}
@@ -509,6 +817,10 @@ export function PinWindow() {
       onDoubleClick={(e) => { if (!(e.target as HTMLElement).closest(".pin__menu")) closePin(); }}
       onContextMenu={(e) => {
         e.preventDefault();
+        if (suppressContextMenuRef.current) {
+          suppressContextMenuRef.current = false;
+          return;
+        }
         if (demo) { setDemoMenu(true); return; }
         // Меню — отдельное окно поверх всего: не обрезается краями закрепа.
         const cx = e.clientX;
@@ -529,12 +841,35 @@ export function PinWindow() {
       }}
     >
       {url ? (
-        <img className="pin__shot" src={url} alt="" draggable={false} />
+        <img ref={shotRef} className="pin__shot" src={url} alt="" draggable={false} />
       ) : demo ? (
         <div className="pin__demo">Закреп (демо)</div>
       ) : null}
+      <canvas
+        ref={previewCanvasRef}
+        className="pin__draw-canvas"
+        style={{ inset: pad, width: `calc(100% - ${pad * 2}px)`, height: `calc(100% - ${pad * 2}px)` }}
+      />
 
       {demoMenu ? <div className="pin__menu"><PinMenuWindow onAction={demoMenuAction} onDismiss={() => setDemoMenu(false)} /></div> : null}
+      {statusToast ? (
+        <div
+          className={`capture__toast pin__toast${statusToast.kind === "error" ? " capture__toast--error" : ""}`}
+          role={statusToast.kind === "error" ? "alert" : "status"}
+          style={{ bottom: pad + 10, maxWidth: `calc(100% - ${pad * 2 + 16}px)` }}
+        >
+          <span className="capture__toast-icon" aria-hidden>
+            {statusToast.kind === "ok" ? (
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none">
+                <path d="M5 13l4 4L19 7" stroke="currentColor" strokeWidth="2.8" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            ) : (
+              "!"
+            )}
+          </span>
+          <span className="capture__toast-text">{statusToast.text}</span>
+        </div>
+      ) : null}
       {error ? <div className="pin__error" role="alert">{error}</div> : null}
 
     </div>

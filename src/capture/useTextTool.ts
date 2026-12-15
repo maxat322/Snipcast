@@ -15,7 +15,7 @@ type Gesture = {
   | { mode: "resize"; original: TextShape; handle: TextHandle; editing: boolean }
 );
 type Options = { scene: AnnotationScene; select: (id: number | null) => void;
-  leaveTool: () => void; nextId: () => number; color: string; fontSize: number;
+  nextId: () => number; color: string; fontSize: number;
   outlineColor?: string; outlineWidth?: number; opacity?:number };
 const point = (e: { clientX: number; clientY: number }): Pt => ({ x: e.clientX, y: e.clientY });
 
@@ -39,19 +39,18 @@ export function useTextTool(options: Options) {
       caret: pt ? caretAtPoint(shape, pt) : shape.text.length });
     optionsRef.current.select(shape.id);
   }, [setEdit]);
-  const commit = useCallback(() => {
+  const commit = useCallback((keepSelection = true) => {
     const session = editRef.current;
     if (!session) return optionsRef.current.scene.ref.current;
     // Clear the synchronous guard before blur/unmount/exports can submit again.
     setEdit(null);
-    const { scene, select, leaveTool } = optionsRef.current;
+    const { scene, select } = optionsRef.current;
     const shape = session.shape;
     scene.change((shapes) => {
       if (!shape.text.trim()) return shapes.filter((s) => s.id !== shape.id);
       return session.original ? shapes.map((s) => s.id === shape.id ? shape : s) : [...shapes, shape];
     });
-    select(shape.text.trim() ? shape.id : null);
-    leaveTool();
+    select(keepSelection && shape.text.trim() ? shape.id : null);
     return scene.ref.current;
   }, [setEdit]);
   const release = useCallback(() => {
@@ -67,13 +66,11 @@ export function useTextTool(options: Options) {
       release(); setFrame(null);
       return true;
     }
-    const session = editRef.current;
-    if (!session) return false;
-    setEdit(null);
-    optionsRef.current.select(session.original?.id ?? null);
-    optionsRef.current.leaveTool();
+    if (!editRef.current) return false;
+    // Esc сохраняет набранный текст, снимает выделение и оставляет инструмент «Текст» активным.
+    commit(false);
     return true;
-  }, [setEdit, release, update]);
+  }, [commit, release, update]);
   const capture = useCallback((gesture: Gesture) => {
     gestureRef.current = gesture;
     gesture.owner.setPointerCapture(gesture.pointerId);

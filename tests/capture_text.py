@@ -68,7 +68,8 @@ def setup(browser, dpr=1):
 
 
 def create(page, text, frame=None, at=(320, 240)):
-    text_button(page).click()
+    if "is-active" not in (text_button(page).get_attribute("class") or ""):
+        text_button(page).click()
     if frame:
         drag(page, at, (at[0] + frame[0], at[1] + frame[1]))
     else:
@@ -82,7 +83,7 @@ def confirm(page):
     page.keyboard.press("Control+Enter")
     assert editor(page).count() == 0
     assert selection(page).count() == 1
-    assert "is-active" not in (text_button(page).get_attribute("class") or "")
+    assert "is-active" in (text_button(page).get_attribute("class") or "")
 
 
 def red_bbox(image):
@@ -139,8 +140,8 @@ def test_creation_and_export(browser, dpr):
     assert red_bbox(png)
     png.save(OUT / f"export-{dpr}.png")
     # Export and committed overlay must have the same text pixel bounds, relative to the crop.
-    # Selection handles can cover descenders; they are UI chrome, not exported pixels.
-    selection(page).evaluate("el => el.style.visibility = 'hidden'")
+    # Selection handles and active tool UI are chrome, not exported pixels.
+    page.locator(".capture__text-selection, .capture__ui").evaluate_all("els => els.forEach(el => { el.style.visibility = 'hidden'; })")
     final = Image.open(io.BytesIO(page.screenshot()))
     expected = final.crop((round(100*dpr), round(100*dpr), round(1130*dpr), round(660*dpr)))
     for a, b in zip(red_bbox(expected), red_bbox(png)):
@@ -177,10 +178,14 @@ def test_free_and_keyboard(browser):
     near(bounds(selection(page))["y"], moved["y"])
     page.mouse.dblclick(frame["x"]+10,frame["y"]+12)
     assert editor(page).input_value().startswith("Свободный текст")
-    editor(page).fill("Отменённая правка")
+    editor(page).fill("Обновлённый текст")
+    # Esc сохраняет набранный текст, снимает выделение и оставляет инструмент «Текст» активным.
     page.keyboard.press("Escape")
+    assert editor(page).count() == 0
+    assert selection(page).count() == 0
+    assert "is-active" in (text_button(page).get_attribute("class") or "")
     page.mouse.dblclick(frame["x"]+10,frame["y"]+12)
-    assert editor(page).input_value().startswith("Свободный текст")
+    assert editor(page).input_value() == "Обновлённый текст"
     page.keyboard.press("Control+Enter")
     page.keyboard.press("Delete")
     assert selection(page).count() == 0
@@ -190,9 +195,13 @@ def test_free_and_keyboard(browser):
     assert selection(page).count() == 1
     page.keyboard.press("Escape")
     assert selection(page).count() == 0
+    assert "is-active" in (text_button(page).get_attribute("class") or "")
+    # Второй Esc выключает инструмент «Текст».
+    page.keyboard.press("Escape")
+    assert "is-active" not in (text_button(page).get_attribute("class") or "")
     assert not errors, errors
     page.close()
-    RESULTS.append({"test": "free text, multiline, arrows, edit cancel, delete, undo/redo, Esc"})
+    RESULTS.append({"test": "free text, multiline, arrows, Esc commit + keep tool, delete, undo/redo"})
 
 
 def test_handles(browser):
@@ -257,15 +266,18 @@ def test_properties_focus_and_move(browser):
     assert editor(page).evaluate("el => getComputedStyle(el).color") == "rgb(81, 100, 242)"
     near(float(editor(page).evaluate("el => parseFloat(getComputedStyle(el).fontSize)")), 23)
     page.keyboard.press("Escape")
-    # Explicit empty submission removes existing text; empty/cancelled creation leaves no object.
+    # Explicit empty submission removes existing text; empty creation with Esc leaves no object, keeping tool active.
+    page.mouse.click(moved["x"] + 10, moved["y"] + 10)
     reopen(page)
     editor(page).fill("")
     page.keyboard.press("Control+Enter")
     assert selection(page).count() == 0
-    text_button(page).click()
     page.mouse.click(600, 400)
+    assert editor(page).count() == 1
     page.keyboard.press("Escape")
+    assert editor(page).count() == 0
     assert selection(page).count() == 0
+    assert "is-active" in (text_button(page).get_attribute("class") or "")
     assert not errors, errors
     page.close()
     RESULTS.append({"test": "property focus/caret, font size, move, double-click caret, empty text"})
@@ -318,7 +330,7 @@ def test_editing_resize_threshold_and_outside_commit(browser):
     drag(page, (320, 240), (322, 242))
     assert editor(page).get_attribute("wrap") == "off"
     page.keyboard.press("Escape")
-    text_button(page).click()
+    assert "is-active" in (text_button(page).get_attribute("class") or "")
     drag(page, (500, 380), (320, 240))
     editor(page).fill("Редактирование внутри рамки")
     before = bounds(editor(page))
@@ -332,8 +344,16 @@ def test_editing_resize_threshold_and_outside_commit(browser):
     near(after["x"] + after["width"], before["x"] + before["width"])
     near(after["y"] + after["height"], before["y"] + before["height"])
     assert editor(page).evaluate("el => [el.selectionStart, el.selectionEnd]") == [3, 7]
+    # Клик в свободное место при активном инструменте «Текст» сохраняет текущий текст и сразу создаёт новый.
     page.mouse.click(800, 450)
+    assert editor(page).count() == 1
+    assert editor(page).input_value() == ""
+    editor(page).fill("Второй текст")
+    page.keyboard.press("Escape")
     assert editor(page).count() == 0
+    assert "is-active" in (text_button(page).get_attribute("class") or "")
+    # Выбираем первый текст кликом и проверяем минимальную высоту рамки.
+    page.mouse.click(after["x"] + 15, after["y"] + 15)
     assert selection(page).count() == 1
     # Height can shrink to the text but never clips it.
     handle = bounds(page.locator('[data-tsize="s"]'))
@@ -344,6 +364,7 @@ def test_editing_resize_threshold_and_outside_commit(browser):
     assert editor(page).evaluate("el => el.scrollHeight <= el.clientHeight + 1")
     page.keyboard.press("Escape")
     # A lost/cancelled pointer restores geometry and leaves the next gesture usable.
+    page.mouse.click(after["x"] + 15, after["y"] + 15)
     original = bounds(selection(page))
     page.mouse.move(original["x"] + 20, original["y"] + 10)
     page.mouse.down()

@@ -87,7 +87,7 @@ export function TextSuggestions(){
     if(!e.nativeEvent.isComposing)void complete(intent.clipboard);
   };
   const spell=!pending?view.spell??null:null;
-  const spellCandidates=spell?spell.candidates.slice(0,3):[];
+  const spellCandidates=spell?spell.candidates.slice(0,5):[];
   const spellHeaderTitle=spell?(spell.mode==="corrected"?"Автозамена":spell.mode==="learn"?"Личный словарь":"Правописание"):(pending?"Поля шаблона":"Шаблоны");
   const spellHeaderQuery=spell?(spell.mode==="corrected"&&spell.corrected?`${spell.original} → ${spell.corrected}`:spell.original):(pending?.title??view.query);
   const keepFocus=(e:{preventDefault:()=>void})=>e.preventDefault();

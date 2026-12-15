@@ -4,10 +4,12 @@ import App from "./App";
 import {CommandsApp} from "./commands/CommandsApp";
 import { SettingsApp } from "./SettingsApp";
 import { AiAgentApp } from "./aiagent/AiAgentApp";
+import { AiModelMenuWindow } from "./aiagent/AiModelMenuWindow";
 import { CaptureOverlay } from "./capture/CaptureOverlay";
 import { PinWindow } from "./capture/PinWindow";
 import { PinMenuWindow } from "./capture/PinMenuWindow";
 import {UpdateNotice} from "./UpdateNotice";
+import {WhatsNew} from "./WhatsNew";
 import {TextSuggestions} from "./suggestions/TextSuggestions";
 import {RecordControl,VideoEditor} from "./video/VideoApp";
 import "./paletteSurface.css";
@@ -20,10 +22,13 @@ import "./paletteSurface.css";
  * Скриншот живёт в едином окне "capture-0" на виртуальном рабочем столе,
  * закреплённые кропы — в окнах "pin-N".
  */
-function resolveUiKind(): "command-tool" | "settings" | "aiagent" | "palette" | "capture" | "pin" | "pinmenu" | "update-notice" | "video-control" | "video-editor" | "text-suggestions" {
+function resolveUiKind(): "command-tool" | "settings" | "aiagent" | "aimenu" | "palette" | "capture" | "pin" | "pinmenu" | "update-notice" | "whats-new" | "video-control" | "video-editor" | "text-suggestions" {
   const q = new URLSearchParams(window.location.search).get("snipcast");
   if (q === "command-tool") return "command-tool";
   if (q === "settings") return "settings";
+  if (q === "aiagent") return "aiagent";
+  if (q === "aimenu") return "aimenu";
+  if (q === "whats-new") return "whats-new";
   if(q==="text-suggestions")return q;
   if(q==="video-control"||q==="video-editor")return q;
   /* Демо-режим в обычном браузере: ?snipcast=capture / ?snipcast=pin */
@@ -43,10 +48,12 @@ function resolveUiKind(): "command-tool" | "settings" | "aiagent" | "palette" | 
     const label = meta?.currentWindow?.label ?? meta?.currentWebview?.windowLabel;
     if (label === "settings") return "settings";
     if (label === "aiagent") return "aiagent";
+    if (label === "aimenu") return "aimenu";
     if (label?.startsWith("capture-")) return "capture";
     if (label?.startsWith("pin-")) return "pin";
     if (label === "pinmenu") return "pinmenu";
     if(label==="update-notice")return "update-notice";
+    if(label==="whats-new")return "whats-new";
   } catch {
     /* ignore */
   }
@@ -65,9 +72,9 @@ function mount() {
     document.documentElement.classList.add("video-root");
     ReactDOM.createRoot(root).render(kind==="video-control"?<RecordControl/>:<VideoEditor/>);return;
   }
-  if(kind==="update-notice"){
+  if(kind==="update-notice"||kind==="whats-new"){
     document.documentElement.classList.add("update-root");
-    ReactDOM.createRoot(root).render(<UpdateNotice/>);return;
+    ReactDOM.createRoot(root).render(kind==="whats-new"?<WhatsNew/>:<UpdateNotice/>);return;
   }
 
   if (kind === "capture" || kind === "pin" || kind === "pinmenu") {
@@ -78,6 +85,17 @@ function mount() {
     ReactDOM.createRoot(root).render(
       <React.StrictMode>
         {kind === "capture" ? <CaptureOverlay /> : kind === "pinmenu" ? <PinMenuWindow /> : <PinWindow />}
+      </React.StrictMode>,
+    );
+    return;
+  }
+
+  if (kind === "aimenu") {
+    document.documentElement.classList.add("aimenu-root");
+    document.body.classList.add("aimenu-body");
+    ReactDOM.createRoot(root).render(
+      <React.StrictMode>
+        <AiModelMenuWindow />
       </React.StrictMode>,
     );
     return;

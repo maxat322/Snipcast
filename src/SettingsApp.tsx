@@ -19,6 +19,13 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import {CaptureActionHotkeyField} from "./components/CaptureActionHotkeyField";
 import {ClearHotkeyButton} from "./components/ClearHotkeyButton";
 import {TemplateGroupTabs} from "./components/TemplateGroupTabs";
+import {
+  AiFallbackModels,
+  makeAiFallbackSlots,
+  normalizeAiFallbackModels,
+  reorderList,
+  type AiFallbackSlot,
+} from "./components/AiFallbackModels";
 import {SuggestionsSettings} from "./suggestions/SuggestionsSettings";
 import {SpellcheckSettings} from "./suggestions/SpellcheckSettings";
 import { createHotkeyRecorder, tauriHotkeyToDisplay } from "./hotkeyFormat";
@@ -573,6 +580,9 @@ export function SettingsApp() {
   /** В фокусе показываем реальный ключ (для редактирования), вне — маску. */
   const [aiKeyFocused, setAiKeyFocused] = useState(false);
   const [aiModelDraft, setAiModelDraft] = useState("");
+  const [aiFallbackSlots, setAiFallbackSlots] = useState<AiFallbackSlot[]>(() =>
+    makeAiFallbackSlots([]),
+  );
   const [aiTesting, setAiTesting] = useState(false);
   /** null — проверки ещё не было; true/false — результат snipcast_ai_test. */
   const [aiTestOk, setAiTestOk] = useState<boolean | null>(null);
@@ -704,6 +714,7 @@ export function SettingsApp() {
       setApiPortDraft(String(c.apiPort));
       setAiKeyDraft(c.aiApiKey ?? "");
       setAiModelDraft(c.aiModel ?? "");
+      setAiFallbackSlots(makeAiFallbackSlots(c.aiFallbackModels));
     } else {
       problems.push(`настройки: ${String(cRes.reason)}`);
     }
@@ -942,6 +953,40 @@ export function SettingsApp() {
     }, 500);
     return () => clearTimeout(t);
   }, [aiModelDraft, config, patchAppConfig]);
+
+  useEffect(() => {
+    if (!config) return;
+    const next = aiFallbackSlots.map((s) => s.value);
+    const saved = normalizeAiFallbackModels(config.aiFallbackModels);
+    if (next.every((v, i) => v === saved[i])) return;
+    const t = window.setTimeout(() => {
+      void patchAppConfig({ aiFallbackModels: next });
+    }, 500);
+    return () => clearTimeout(t);
+  }, [aiFallbackSlots, config, patchAppConfig]);
+
+  const onAiFallbackChange = useCallback((index: number, value: string) => {
+    setAiFallbackSlots((prev) =>
+      prev.map((slot, i) => (i === index ? { ...slot, value } : slot)),
+    );
+  }, []);
+
+  const onAiFallbackReorder = useCallback(
+    (fromIndex: number, toIndex: number) => {
+      const next = reorderList(aiFallbackSlots, fromIndex, toIndex);
+      setAiFallbackSlots(next);
+      void patchAppConfig({ aiFallbackModels: next.map((s) => s.value) });
+    },
+    [aiFallbackSlots, patchAppConfig],
+  );
+
+  const onAiFallbackBlur = useCallback(() => {
+    if (!config) return;
+    const next = aiFallbackSlots.map((s) => s.value);
+    const saved = normalizeAiFallbackModels(config.aiFallbackModels);
+    if (next.every((v, i) => v === saved[i])) return;
+    void patchAppConfig({ aiFallbackModels: next });
+  }, [aiFallbackSlots, config, patchAppConfig]);
 
   /** Проверка ключа/модели на стороне бэкенда; ошибка приходит через reject. */
   const runAiTest = useCallback(async () => {
@@ -2643,16 +2688,29 @@ export function SettingsApp() {
               </div>
 
               <div className="settings__option settings__option--stack">
-                <span className="settings__option-label">Модель</span>
+                <span className="settings__option-label">Основная модель</span>
                 <input
                   type="text"
                   value={aiModelDraft}
                   onChange={(e) => setAiModelDraft(e.target.value)}
-                  placeholder="openai/gpt-6-luna"
+                  placeholder="openai/gpt-6-luna-pro"
                   spellCheck={false}
-                  aria-label="Модель ИИ"
+                  aria-label="Основная модель ИИ"
                 />
                 <p className="settings__screenshot-muted">Список моделей: polza.ai/models</p>
+              </div>
+
+              <div className="settings__option settings__option--stack">
+                <span className="settings__option-label">Запасные модели</span>
+                <p className="settings__screenshot-muted">
+                  Вызываются по порядку, если основная модель вернула ошибку (кроме ошибки баланса).
+                </p>
+                <AiFallbackModels
+                  slots={aiFallbackSlots}
+                  onChange={onAiFallbackChange}
+                  onReorder={onAiFallbackReorder}
+                  onBlur={onAiFallbackBlur}
+                />
               </div>
 
               <div className="settings__option settings__option--stack">

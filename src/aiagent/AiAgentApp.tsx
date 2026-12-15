@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -13,6 +14,8 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { LogicalSize, PhysicalPosition } from "@tauri-apps/api/dpi";
 import type { AiChatMessage, AppConfig } from "../types";
 import { applyUiThemeSetting, normalizeUiTheme } from "../uiTheme";
+import { ThemedSelect } from "../components/ThemedSelect";
+import "../theme-overrides.css";
 import "./aiagent.css";
 
 /** История чата, как её отдаёт бэкенд (snipcast_ai_history). */
@@ -20,6 +23,8 @@ type AiHistory = {
   messages: AiChatMessage[];
   /** Картинки, прикреплённые из оверлея: уйдут со следующим сообщением. */
   pendingImageIds: number[];
+  /** Активная модель текущего чата (если уже выбиралась или сработала запасная). */
+  activeModel?: string | null;
 };
 
 /** Сообщение в ленте: история бэкенда + локальные маркеры стриминга/ошибки. */
@@ -70,7 +75,7 @@ function IconCheck() {
 /** Размеры окна (логические), синхронизированы с ai.rs: сначала компактное
  *  поле ввода, после первого ответа — полный чат. */
 const WIN_W = 420;
-const WIN_COMPACT_H = 72;
+const WIN_COMPACT_H = 98;
 const WIN_FULL_H = 560;
 
 // ---------------------------------------------------------------------------
@@ -130,11 +135,18 @@ export function AiAgentApp() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   /** false — компактное окно одного поля ввода; полный чат после первого ответа. */
   const [expanded, setExpanded] = useState(false);
+  /** В компактном режиме открыто отдельное всплывающее окно выбора модели `aimenu`. */
+  const [compactMenuOpen, setCompactMenuOpen] = useState(false);
+  const compactMenuOpenRef = useRef(false);
+  compactMenuOpenRef.current = compactMenuOpen;
+  /** Фактическая модель последнего ответа (если сработала запасная). */
+  const [activeModel, setActiveModel] = useState<string | null>(null);
   /** objectURL миниатюр: imageId → url. */
   const [imgUrls, setImgUrls] = useState<Record<number, string>>({});
 
   const feedRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const compactModelBtnRef = useRef<HTMLButtonElement | null>(null);
   /** Прокручиваем ленту вниз, только пока пользователь сам у нижнего края. */
   const stickRef = useRef(true);
   const keySeqRef = useRef(0);
@@ -142,6 +154,8 @@ export function AiAgentApp() {
   const requestedRef = useRef<Set<number>>(new Set());
   const unAttachRef = useRef<(() => void) | null>(null);
   const unDeltaRef = useRef<(() => void) | null>(null);
+  const unModelRef = useRef<(() => void) | null>(null);
+  const unMenuClosedRef = useRef<(() => void) | null>(null);
 
   const nextKey = () => `m${keySeqRef.current++}`;
 
@@ -151,24 +165,30 @@ export function AiAgentApp() {
 
   useEffect(() => {
     let dead = false;
-    void invoke<AppConfig>("snipcast_get_config")
-      .then((c) => {
-        if (dead) return;
-        setCfg(c);
-        applyUiThemeSetting(normalizeUiTheme(c.theme));
-      })
-      .catch((e) => console.error("[Snipcast] не удалось загрузить настройки:", e));
+    const loadConfig = () =>
+      invoke<AppConfig>("snipcast_get_config")
+        .then((c) => {
+          if (dead) return;
+          setCfg(c);
+          applyUiThemeSetting(normalizeUiTheme(c.theme));
+        })
+        .catch((e) => console.error("[Snipcast] не удалось загрузить настройки:", e));
+    void loadConfig();
     void invoke<AiHistory>("snipcast_ai_history")
       .then((h) => {
         if (dead) return;
         setMessages(h.messages.map((m) => toUiMessage(m, nextKey())));
         setPending(h.pendingImageIds ?? []);
+        if (h.activeModel?.trim()) setActiveModel(h.activeModel.trim());
         // Чат уже был (окно переоткрыли) — сразу полный размер.
         setExpanded((h.messages?.length ?? 0) > 0);
       })
       .catch((e) => console.error("[Snipcast] не удалось загрузить историю чата:", e));
+    const onFocus = () => void loadConfig();
+    window.addEventListener("focus", onFocus);
     return () => {
       dead = true;
+      window.removeEventListener("focus", onFocus);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -180,7 +200,7 @@ export function AiAgentApp() {
     if (expanded) return;
     let stop = false;
     const focusInput = () => {
-      if (stop) return;
+      if (stop || compactMenuOpenRef.current) return;
       void getCurrentWindow()
         .setFocus()
         .catch(() => {
@@ -195,10 +215,13 @@ export function AiAgentApp() {
     };
   }, [expanded]);
 
-  // Esc закрывает окно чата независимо от того, где фокус.
+  // Esc закрывает окно чата, если сейчас не открыто меню выбора модели.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      if (e.defaultPrevented || document.querySelector(".aiagent__model-picker [role='listbox']")) {
+        return;
+      }
       e.preventDefault();
       void getCurrentWindow().close();
     };
@@ -243,12 +266,29 @@ export function AiAgentApp() {
       if (dead) f();
       else unDeltaRef.current = f;
     });
+    void listen<{ model: string }>("snipcast://ai-model", (e) => {
+      if (e.payload.model?.trim()) setActiveModel(e.payload.model.trim());
+    }).then((f) => {
+      if (dead) f();
+      else unModelRef.current = f;
+    });
+    void listen("snipcast://ai-menu-closed", () => {
+      setCompactMenuOpen(false);
+      window.requestAnimationFrame(() => inputRef.current?.focus());
+    }).then((f) => {
+      if (dead) f();
+      else unMenuClosedRef.current = f;
+    });
     return () => {
       dead = true;
       unAttachRef.current?.();
       unDeltaRef.current?.();
+      unModelRef.current?.();
+      unMenuClosedRef.current?.();
       unAttachRef.current = null;
       unDeltaRef.current = null;
+      unModelRef.current = null;
+      unMenuClosedRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -396,9 +436,54 @@ export function AiAgentApp() {
     }
   };
 
+  const modelOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const list: { value: string; label: string }[] = [];
+    const push = (raw?: string | null) => {
+      const m = raw?.trim();
+      if (!m || seen.has(m)) return;
+      seen.add(m);
+      list.push({ value: m, label: m });
+    };
+    push(cfg?.aiModel);
+    for (const fb of cfg?.aiFallbackModels ?? []) push(fb);
+    push(activeModel);
+    return list;
+  }, [cfg?.aiModel, cfg?.aiFallbackModels, activeModel]);
+
+  const selectedModel = (activeModel || cfg?.aiModel || modelOptions[0]?.value || "").trim();
+
+  const openCompactModelMenu = useCallback(async () => {
+    if (sending || modelOptions.length <= 1) return;
+    if (compactMenuOpenRef.current) {
+      setCompactMenuOpen(false);
+      void invoke("snipcast_ai_model_menu_close").catch(() => {});
+      return;
+    }
+    const btn = compactModelBtnRef.current;
+    if (!btn) return;
+    const rect = btn.getBoundingClientRect();
+    try {
+      const opened = await invoke<boolean>("snipcast_ai_model_menu_open", {
+        left: rect.left,
+        top: rect.top,
+        bottom: rect.bottom,
+        models: modelOptions.map((o) => o.value),
+        selected: selectedModel,
+      });
+      setCompactMenuOpen(!!opened);
+    } catch {
+      setCompactMenuOpen(false);
+    }
+  }, [sending, modelOptions, selectedModel]);
+
   const send = useCallback(async () => {
     const text = input.trim();
     if (!text || sending) return;
+    if (compactMenuOpenRef.current) {
+      setCompactMenuOpen(false);
+      void invoke("snipcast_ai_model_menu_close").catch(() => {});
+    }
     const imageIds = pending;
     setInput("");
     setPending([]);
@@ -412,7 +497,10 @@ export function AiAgentApp() {
     setSending(true);
     try {
       // Промис резолвится полным ответом в конце; дельты приходят событием.
-      const full = await invoke<string>("snipcast_ai_send", { text });
+      const full = await invoke<string>("snipcast_ai_send", {
+        text,
+        model: selectedModel || undefined,
+      });
       setMessages((prev) => prev.map((m) => (m.streaming ? { ...m, text: full, streaming: false } : m)));
     } catch (e) {
       // Частичный стриминговый текст сохраняем как текст пузыря.
@@ -422,7 +510,7 @@ export function AiAgentApp() {
       // Ответа может не быть (ошибка/пустой стрим) — всё равно показываем чат.
       setExpanded(true);
     }
-  }, [input, pending, sending, fitInput]);
+  }, [input, pending, sending, fitInput, selectedModel]);
 
   // Скопировать текст сообщения в буфер; на полторы секунды — галочка.
   const copyMessage = useCallback(async (m: UiMessage) => {
@@ -436,7 +524,6 @@ export function AiAgentApp() {
     }
   }, []);
 
-  const modelSub = cfg?.aiModel?.trim() ? cfg.aiModel.trim() : "модель не задана";
   const canSend = !sending && !!input.trim();
 
   // Панель ввода общая для компактного режима и полного чата.
@@ -476,6 +563,31 @@ export function AiAgentApp() {
           </svg>
         </button>
       </div>
+      {!expanded && modelOptions.length > 0 ? (
+        <div className="aiagent__compact-bar" data-tauri-drag-region>
+          <button
+            ref={compactModelBtnRef}
+            type="button"
+            className="aiagent__compact-model-btn"
+            role="combobox"
+            aria-label="Выбрать модель ИИ"
+            aria-haspopup="listbox"
+            aria-expanded={compactMenuOpen}
+            disabled={sending || modelOptions.length <= 1}
+            title={
+              modelOptions.length > 1
+                ? `Выбрать модель: ${selectedModel}`
+                : selectedModel
+            }
+            onClick={() => void openCompactModelMenu()}
+          >
+            <span>{selectedModel}</span>
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden>
+              <path d="m3 4.5 3 3 3-3" stroke="currentColor" strokeWidth="1.5" />
+            </svg>
+          </button>
+        </div>
+      ) : null}
     </footer>
   );
 
@@ -510,9 +622,29 @@ export function AiAgentApp() {
               <span className="aiagent__title" data-tauri-drag-region>
                 ИИ Агент
               </span>
-              <span className="aiagent__model" title={modelSub} data-tauri-drag-region>
-                {modelSub}
-              </span>
+              {modelOptions.length > 0 ? (
+                <div
+                  className="aiagent__model-picker"
+                  title={
+                    modelOptions.length > 1
+                      ? `Сменить модель (контекст чата сохраняется): ${selectedModel}`
+                      : selectedModel
+                  }
+                >
+                  <ThemedSelect
+                    label="Сменить модель ИИ"
+                    value={selectedModel}
+                    options={modelOptions}
+                    onChange={(nextModel) => setActiveModel(nextModel)}
+                    disabled={sending || modelOptions.length <= 1}
+                    preferBelow
+                  />
+                </div>
+              ) : (
+                <span className="aiagent__model" data-tauri-drag-region>
+                  модель не задана
+                </span>
+              )}
             </div>
             <div className="aiagent__header-actions">
               <button

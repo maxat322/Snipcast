@@ -38,6 +38,28 @@ impl Drop for ComGuard {
     }
 }
 
+fn is_valid_in_checker(checker: &ISpellChecker, word: &str) -> bool {
+    let word_w = to_wide(word);
+    unsafe {
+        let Ok(errors) = checker.Check(PCWSTR(word_w.as_ptr())) else {
+            return false;
+        };
+        loop {
+            let mut err_opt: Option<ISpellingError> = None;
+            if errors.Next(&mut err_opt) != S_OK {
+                return true;
+            }
+            let Some(err) = err_opt else {
+                return true;
+            };
+            let action = err.CorrectiveAction().unwrap_or(CORRECTIVE_ACTION_NONE);
+            if action != CORRECTIVE_ACTION_NONE {
+                return false;
+            }
+        }
+    }
+}
+
 pub struct WinSpellChecker {
     factory: ISpellCheckerFactory,
     checkers: HashMap<String, ISpellChecker>,
@@ -220,6 +242,19 @@ impl WinSpellChecker {
                 suggestions.push(rep);
             }
 
+            if lang == "ru-RU" && suggestions.len() < MAX_SUGGESTIONS {
+                for probe in crate::spellcheck::russian_syllable_omission_probes(trimmed) {
+                    if suggestions.len() >= MAX_SUGGESTIONS {
+                        break;
+                    }
+                    if !seen_lower.contains(&probe) && is_valid_in_checker(checker, &probe) {
+                        let cased = crate::spellcheck::match_case(trimmed, &probe);
+                        seen_lower.insert(probe);
+                        suggestions.push(cased);
+                    }
+                }
+            }
+
             if suggestions.len() < MAX_SUGGESTIONS {
                 if let Ok(enum_str) = checker.Suggest(PCWSTR(word_w.as_ptr())) {
                     while suggestions.len() < MAX_SUGGESTIONS {
@@ -381,6 +416,64 @@ mod tests {
                         CheckDecision::AutoCorrect(expected.into()),
                         "expected AutoCorrect({expected:?}) for {typo:?}, raw={raw:?}, ranked={ranked_w:?}"
                     );
+                    let dec_live = crate::spellcheck::decide_live(typo, &raw, &empty, &empty);
+                    assert_eq!(
+                        dec_live,
+                        CheckDecision::AutoCorrect(expected.into()),
+                        "expected decide_live AutoCorrect({expected:?}) for {typo:?}, raw={raw:?}"
+                    );
+                }
+            }
+
+            // Live user-dictionary suggestion test: "закомитил" with "закоммитил" in user_dict
+            // must suggest/autocorrect to "закоммитил" even though Windows ru-RU COM does not know it.
+            if let Some(raw_zakomitil) = checker.check_word("закомитил", Some("ru-RU")).unwrap() {
+                let mut user_dict = HashSet::new();
+                user_dict.insert("закоммитил".to_string());
+                let dec_user =
+                    crate::spellcheck::decide_live("закомитил", &raw_zakomitil, &user_dict, &empty);
+                assert_eq!(
+                    dec_user,
+                    CheckDecision::AutoCorrect("закоммитил".into()),
+                    "expected 'закоммитил' for 'закомитил', raw={raw_zakomitil:?}"
+                );
+                assert_eq!(
+                    crate::spellcheck::decide_live("закоммитил", &raw_zakomitil, &user_dict, &empty),
+                    CheckDecision::Valid
+                );
+            }
+
+            // Live syllable-omission recovery test: Windows ru-RU COM Suggest() omits "модифицировать"
+            // for "модифировать"; our verified probes must recover it and rank it #1 (never auto-correcting
+            // to "мотивировать").
+            if let Some(raw_mod) = checker.check_word("модифировать", Some("ru-RU")).unwrap() {
+                assert!(
+                    raw_mod.iter().any(|s| s == "модифицировать"),
+                    "expected 'модифицировать' in recovered suggestions: {raw_mod:?}"
+                );
+                let dec_mod =
+                    crate::spellcheck::decide_live("модифировать", &raw_mod, &empty, &empty);
+                match &dec_mod {
+                    CheckDecision::Ambiguous(list) => {
+                        assert_eq!(list[0], "модифицировать", "dec_mod={dec_mod:?}");
+                        assert!(list.iter().any(|s| s == "мотивировать"), "dec_mod={dec_mod:?}");
+                    }
+                    CheckDecision::AutoCorrect(w) => assert_eq!(w, "модифицировать"),
+                    other => panic!("unexpected live decision for 'модифировать': {other:?}"),
+                }
+            }
+            for (typo, expected) in [
+                ("верифировать", "верифицировать"),
+                ("кодифировать", "кодифицировать"),
+                ("классифировать", "классифицировать"),
+                ("идентифировать", "идентифицировать"),
+                ("оптимировать", "оптимизировать"),
+            ] {
+                if let Some(raw) = checker.check_word(typo, Some("ru-RU")).unwrap() {
+                    assert!(
+                        raw.iter().any(|s| s == expected),
+                        "expected {expected:?} for {typo:?} in {raw:?}"
+                    );
                 }
             }
         }
@@ -394,6 +487,12 @@ mod tests {
                     dec_w,
                     CheckDecision::AutoCorrect(expected.into()),
                     "expected AutoCorrect({expected:?}) for {typo:?}, raw={raw:?}, ranked={ranked_w:?}"
+                );
+                let dec_live = crate::spellcheck::decide_live(typo, &raw, &empty, &empty);
+                assert_eq!(
+                    dec_live,
+                    CheckDecision::AutoCorrect(expected.into()),
+                    "expected decide_live AutoCorrect({expected:?}) for {typo:?}, raw={raw:?}"
                 );
             }
         }

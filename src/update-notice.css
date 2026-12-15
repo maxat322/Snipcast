@@ -15,3 +15,32 @@ html.update-root,html.update-root body,html.update-root #root {height:100%;width
 .update-notice[data-theme="light"] {background:#f8f9fc;color:#2c3544;}
 .update-notice[data-theme="light"] button,.update-notice[data-theme="light"] .update-notice__notes {border-color:#ccd3de;}
 .update-notice[data-theme="light"] .update-notice__version,.update-notice[data-theme="light"] header {color:#586477;}
+
+/* Модалка «Что нового» (окно whats-new, на базе update-notice) */
+html.update-root {color-scheme:dark;}
+html[data-app-theme="light"].update-root {color-scheme:light;}
+.whats-new {border:1px solid #2e2e38;gap:14px;padding:18px 20px 20px;}
+.whats-new[data-theme="light"] {border-color:#d4d8e2;}
+.whats-new__header {display:flex;align-items:center;justify-content:space-between;gap:10px;}
+.whats-new__brand {display:inline-flex;align-items:center;gap:8px;font-size:12px;font-weight:600;letter-spacing:.01em;}
+.whats-new__logo {width:22px;height:22px;border-radius:6px;object-fit:cover;pointer-events:none;}
+.whats-new__close {width:28px;height:28px;display:inline-flex;align-items:center;justify-content:center;border-radius:8px;color:#aeb0be;line-height:1;}
+.whats-new__close:hover:not(:disabled) {background:#2a2a34;color:#ffffff;}
+.whats-new[data-theme="light"] .whats-new__close {color:#586477;}
+.whats-new[data-theme="light"] .whats-new__close:hover:not(:disabled) {background:#e4e6ee;color:#12121a;}
+.whats-new__hero {display:flex;flex-direction:column;gap:3px;}
+.whats-new__notes {padding:14px 16px;background:#141418;border-color:#2a2a32;}
+.whats-new[data-theme="light"] .whats-new__notes {background:#ffffff;border-color:#d8dce6;}
+.whats-new__list {margin:0;padding-left:18px;display:flex;flex-direction:column;gap:10px;}
+.whats-new__list li {font-size:13px;line-height:1.5;color:#dcdce4;}
+.whats-new[data-theme="light"] .whats-new__list li {color:#2c3544;}
+.whats-new__lead {font-weight:600;color:#f4f4f8;}
+.whats-new[data-theme="light"] .whats-new__lead {color:#12121a;}
+.whats-new__para {font-size:13px;line-height:1.5;color:#dcdce4;}
+.whats-new__para + .whats-new__para,.whats-new__para + .whats-new__list,.whats-new__list + .whats-new__para {margin-top:10px;}
+.whats-new[data-theme="light"] .whats-new__para {color:#2c3544;}
+.whats-new__code {padding:1px 5px;border-radius:5px;background:rgba(127,127,127,.2);font-family:ui-monospace,monospace;font-size:12px;}
+.whats-new .update-notice__primary {padding:8px 18px;font-weight:500;transition:transform 100ms ease-out,background .12s ease;}
+.whats-new .update-notice__primary:hover:not(:disabled) {background:#4c6ef5;}
+.whats-new .update-notice__primary:active:not(:disabled) {transform:scale(.98);}
+.whats-new button:focus-visible {outline:2px solid #5164f2;outline-offset:2px;}

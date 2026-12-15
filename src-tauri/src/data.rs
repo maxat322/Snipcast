@@ -156,6 +156,9 @@ pub struct AppConfig {
     /// Модель для чата по скриншотам.
     #[serde(default = "default_ai_model")]
     pub ai_model: String,
+    /// Запасные модели ИИ в порядке приоритета (вызываются при ошибке основной, кроме ошибок баланса).
+    #[serde(default = "default_ai_fallback_models")]
+    pub ai_fallback_models: Vec<String>,
 }
 
 fn default_autostart() -> bool {
@@ -246,7 +249,15 @@ fn default_api_port() -> u16 {
 }
 
 fn default_ai_model() -> String {
-    "openai/gpt-6-luna".to_string()
+    "openai/gpt-6-luna-pro".to_string()
+}
+
+fn default_ai_fallback_models() -> Vec<String> {
+    vec![
+        "deepseek/deepseek-v4.1-flash-1017".to_string(),
+        "z-ai/glm-5.3-flash".to_string(),
+        "anthropic/claude-haiku-5.5".to_string(),
+    ]
 }
 
 impl Default for AppConfig {
@@ -280,6 +291,7 @@ impl Default for AppConfig {
             api_port: default_api_port(),
             ai_api_key: String::new(),
             ai_model: default_ai_model(),
+            ai_fallback_models: default_ai_fallback_models(),
         }
     }
 }
@@ -1368,5 +1380,23 @@ mod tests {
         );
 
         std::env::remove_var("SNIPCAST_DATA_DIR");
+    }
+
+    #[test]
+    fn default_ai_models_match_expected_priority() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.ai_model, "openai/gpt-6-luna-pro");
+        assert_eq!(
+            cfg.ai_fallback_models,
+            vec![
+                "deepseek/deepseek-v4.1-flash-1017",
+                "z-ai/glm-5.3-flash",
+                "anthropic/claude-haiku-5.5",
+            ]
+        );
+        // Legacy JSON without aiFallbackModels should inherit defaults.
+        let parsed: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed.ai_model, "openai/gpt-6-luna-pro");
+        assert_eq!(parsed.ai_fallback_models, cfg.ai_fallback_models);
     }
 }

@@ -3,6 +3,10 @@
    фон #1b1b1f / панели #121214 / рамка #3a3a44 / текст #e8e8ec / акцент #5164f2.
    Светлая — через тот же data-app-theme, что использует всё приложение. */
 
+html.aiagent-root {
+  color-scheme: dark;
+}
+
 html.aiagent-root,
 html.aiagent-root body,
 body.aiagent-body {
@@ -47,6 +51,7 @@ body.aiagent-body {
 
 .aiagent__header {
   position: relative;
+  z-index: 10;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -65,7 +70,8 @@ body.aiagent-body {
   display: flex;
   flex-direction: column;
   align-items: center;
-  max-width: 60%;
+  gap: 2px;
+  max-width: calc(100% - 116px);
 }
 
 .aiagent__logo {
@@ -89,6 +95,107 @@ body.aiagent-body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* Кнопка смены модели в шапке (на базе общего ThemedSelect) */
+.aiagent__model-picker {
+  max-width: 100%;
+  display: inline-flex;
+  justify-content: center;
+}
+
+.aiagent__model-picker .snip-select {
+  max-width: 100%;
+  --video-panel: #1c1c24;
+  --video-border: #343442;
+  --video-text: #e8e8ec;
+  --video-active: #2a2e46;
+  --video-accent: #7c8cff;
+}
+
+.aiagent__model-picker .snip-select__trigger {
+  max-width: 100%;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.04);
+  color: #a4a4b4;
+  font-size: 12px;
+  line-height: 1.35;
+  transition:
+    transform 100ms ease-out,
+    background 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease;
+}
+
+.aiagent__model-picker .snip-select__trigger:hover:not(:disabled) {
+  background: #23232c;
+  border-color: #3a3a44;
+  color: #f0f0f6;
+}
+
+.aiagent__model-picker .snip-select__trigger:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.aiagent__model-picker .snip-select__trigger[aria-expanded="true"] {
+  background: #252a42;
+  border-color: #5164f2;
+  color: #f4f4f8;
+}
+
+.aiagent__model-picker .snip-select__trigger:disabled {
+  opacity: 0.72;
+}
+
+.aiagent__model-picker .snip-select__trigger > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.aiagent__model-picker .snip-select__trigger > svg {
+  flex-shrink: 0;
+  opacity: 0.75;
+  transition: transform 0.14s ease;
+}
+
+.aiagent__model-picker .snip-select__trigger[aria-expanded="true"] > svg {
+  transform: rotate(180deg);
+}
+
+.aiagent__model-picker .snip-select__menu {
+  left: 50%;
+  right: auto;
+  transform: translateX(-50%);
+  min-width: 240px;
+  max-width: min(360px, calc(100vw - 24px));
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
+}
+
+.aiagent__model-picker .snip-select__option {
+  font-size: 12px;
+  padding: 7px 10px;
+  gap: 12px;
+}
+
+.aiagent__model-picker .snip-select__option > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aiagent__model-picker .snip-select__trigger,
+  .aiagent__model-picker .snip-select__trigger > svg {
+    transition: none;
+  }
+  .aiagent__model-picker .snip-select__trigger:active:not(:disabled) {
+    transform: none;
+  }
 }
 
 .aiagent__header-actions {
@@ -199,6 +306,8 @@ body.aiagent-body {
 /* Пузыри */
 
 .aiagent__bubble {
+  max-width: 100%;
+  box-sizing: border-box;
   padding: 8px 12px;
   border-radius: 12px;
   font-size: 13px;
@@ -397,6 +506,166 @@ body.aiagent-body {
   display: flex;
   flex-direction: column;
   justify-content: center;
+  padding: 10px 12px;
+}
+
+.aiagent__compact-bar {
+  display: flex;
+  align-items: center;
+  margin-top: 8px;
+  min-width: 0;
+}
+
+.aiagent__compact-model-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.04);
+  color: #a4a4b4;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.35;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    transform 100ms ease-out,
+    background 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease;
+}
+
+.aiagent__compact-model-btn:hover:not(:disabled) {
+  background: #23232c;
+  border-color: #3a3a44;
+  color: #f0f0f6;
+}
+
+.aiagent__compact-model-btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.aiagent__compact-model-btn[aria-expanded="true"] {
+  background: #252a42;
+  border-color: #5164f2;
+  color: #f4f4f8;
+}
+
+.aiagent__compact-model-btn:focus-visible {
+  outline: 2px solid #5164f2;
+  outline-offset: 2px;
+}
+
+.aiagent__compact-model-btn:disabled {
+  opacity: 0.72;
+  cursor: default;
+}
+
+.aiagent__compact-model-btn > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.aiagent__compact-model-btn > svg {
+  flex-shrink: 0;
+  opacity: 0.75;
+  transition: transform 0.14s ease;
+}
+
+.aiagent__compact-model-btn[aria-expanded="true"] > svg {
+  transform: rotate(180deg);
+}
+
+/* Отдельное всплывающее окно выбора модели (label "aimenu") */
+html.aimenu-root,
+html.aimenu-root body,
+body.aimenu-body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  overflow: hidden;
+  background: #1c1c24;
+  border-radius: 9px;
+  clip-path: inset(0 round 9px);
+}
+
+.aimenu {
+  box-sizing: border-box;
+  height: 100vh;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  background: #1c1c24;
+  border: 1px solid #343442;
+  border-radius: 9px;
+  color: #e8e8ec;
+  font-family:
+    ui-sans-serif,
+    system-ui,
+    -apple-system,
+    "Segoe UI",
+    Roboto,
+    sans-serif;
+  font-size: 12px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.aimenu__option {
+  display: flex;
+  width: 100%;
+  height: 32px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #e8e8ec;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.aimenu__option.is-active,
+.aimenu__option:hover {
+  background: #2a2e46;
+}
+
+.aimenu__option[aria-selected="true"] {
+  color: #7c8cff;
+}
+
+.aimenu__option:focus-visible {
+  outline: 2px solid #5164f2;
+  outline-offset: -2px;
+}
+
+.aimenu__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aimenu__check {
+  flex-shrink: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aiagent__compact-model-btn,
+  .aiagent__compact-model-btn > svg {
+    transition: none;
+  }
+  .aiagent__compact-model-btn:active:not(:disabled) {
+    transform: none;
+  }
 }
 
 .aiagent__thinking {
@@ -447,7 +716,7 @@ body.aiagent-body {
 .aiagent__header,
 .aiagent__feed,
 .aiagent__pending,
-.aiagent__composer {
+.aiagent:not(.is-compact) .aiagent__composer {
   animation: aiagent-appear 0.28s ease;
 }
 
@@ -465,6 +734,10 @@ body.aiagent-body {
 /* ---------------------------------------------------------------------------
    Светлая тема (data-app-theme на <html>, как в SettingsApp/палитре)
    --------------------------------------------------------------------------- */
+
+html[data-app-theme="light"].aiagent-root {
+  color-scheme: light;
+}
 
 html[data-app-theme="light"].aiagent-root,
 html[data-app-theme="light"].aiagent-root body,
@@ -489,6 +762,79 @@ html[data-app-theme="light"].aiagent-root .aiagent__title {
 
 html[data-app-theme="light"].aiagent-root .aiagent__model {
   color: #586477;
+}
+
+html[data-app-theme="light"].aiagent-root .aiagent__model-picker .snip-select {
+  --video-panel: #ffffff;
+  --video-border: #d0d0dc;
+  --video-text: #1a1a22;
+  --video-active: #e6e9fb;
+  --video-accent: #3b5bdb;
+}
+
+html[data-app-theme="light"].aiagent-root .aiagent__model-picker .snip-select__trigger {
+  border-color: rgba(18, 18, 26, 0.1);
+  background: rgba(18, 18, 26, 0.04);
+  color: #4a5468;
+}
+
+html[data-app-theme="light"].aiagent-root .aiagent__model-picker .snip-select__trigger:hover:not(:disabled) {
+  background: #e6e6f0;
+  border-color: #c2c2d0;
+  color: #12121a;
+}
+
+html[data-app-theme="light"].aiagent-root .aiagent__model-picker .snip-select__trigger[aria-expanded="true"] {
+  background: #e0e4f8;
+  border-color: #5164f2;
+  color: #12121a;
+}
+
+html[data-app-theme="light"].aiagent-root .aiagent__model-picker .snip-select__menu {
+  box-shadow: 0 10px 28px rgba(18, 18, 26, 0.14);
+}
+
+html[data-app-theme="light"].aiagent-root .aiagent__compact-model-btn {
+  border-color: rgba(18, 18, 26, 0.1);
+  background: rgba(18, 18, 26, 0.04);
+  color: #4a5468;
+}
+
+html[data-app-theme="light"].aiagent-root .aiagent__compact-model-btn:hover:not(:disabled) {
+  background: #e6e6f0;
+  border-color: #c2c2d0;
+  color: #12121a;
+}
+
+html[data-app-theme="light"].aiagent-root .aiagent__compact-model-btn[aria-expanded="true"] {
+  background: #e0e4f8;
+  border-color: #5164f2;
+  color: #12121a;
+}
+
+html[data-app-theme="light"].aimenu-root,
+html[data-app-theme="light"].aimenu-root body,
+html[data-app-theme="light"].aimenu-root body.aimenu-body {
+  background: #ffffff;
+}
+
+html[data-app-theme="light"].aimenu-root .aimenu {
+  background: #ffffff;
+  border-color: #d0d0dc;
+  color: #1a1a22;
+}
+
+html[data-app-theme="light"].aimenu-root .aimenu__option {
+  color: #1a1a22;
+}
+
+html[data-app-theme="light"].aimenu-root .aimenu__option.is-active,
+html[data-app-theme="light"].aimenu-root .aimenu__option:hover {
+  background: #e6e9fb;
+}
+
+html[data-app-theme="light"].aimenu-root .aimenu__option[aria-selected="true"] {
+  color: #3b5bdb;
 }
 
 html[data-app-theme="light"].aiagent-root .aiagent__warn {

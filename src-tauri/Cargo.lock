@@ -4268,7 +4268,7 @@ checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
 
 [[package]]
 name = "snipcast"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -4294,6 +4294,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "spellbook",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",
@@ -4365,6 +4366,16 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps",
+]
+
+[[package]]
+name = "spellbook"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d204abcbdf8e88729306a8d0ca01a79d8a49969fe1f84696909d6dbc4321c1a"
+dependencies = [
+ "foldhash 0.2.0",
+ "hashbrown 0.17.0",
 ]
 
 [[package]]

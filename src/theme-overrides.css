@@ -508,7 +508,34 @@ html[data-app-theme="light"].settings-root .settings__danger:hover {
   background: #fff0f0;
 }
 
-/* Единый вид скроллбаров в палитре и настройках */
+html[data-app-theme="light"].settings-root .settings__ai-fallback-handle {
+  border-color: #c8c8d4;
+  background: #f2f2f6;
+  color: #5a5a68;
+}
+
+html[data-app-theme="light"].settings-root .settings__ai-fallback-handle:hover {
+  border-color: #b4b4c4;
+  background: #e6e6f0;
+  color: #12121a;
+}
+
+html[data-app-theme="light"].settings-root .settings__ai-fallback-row.is-dragging .settings__ai-fallback-handle,
+html[data-app-theme="light"].settings-root .settings__ai-fallback-handle:active {
+  background: #e0e4f8;
+  border-color: #5164f2;
+  color: #12121a;
+}
+
+html[data-app-theme="light"].settings-root .settings__ai-fallback-row.is-dragging {
+  filter: drop-shadow(0 8px 18px rgba(18, 18, 26, 0.16));
+}
+
+html[data-app-theme="light"].settings-root .settings__ai-fallback-order {
+  color: #5a5a68;
+}
+
+/* Единый вид скроллбаров в палитре, настройках и окне ИИ-агента */
 .palette__list,
 .palette__group-tabs,
 .palette__modal-fields,
@@ -517,6 +544,9 @@ html[data-app-theme="light"].settings-root .settings__danger:hover {
 .settings__group-tags,
 .settings__filelist ul,
 .settings__templates-body,
+.aiagent__feed,
+.aiagent__code,
+.update-notice__notes,
 :is(.commands__results,.commands__history,.commands__preview,.commands__content,.commands__emoji,.commands__actions,.commands .snip-select__menu) {
   scrollbar-width: thin;
   scrollbar-color: var(--snip-scroll-thumb) var(--snip-scroll-track);
@@ -530,6 +560,9 @@ html[data-app-theme="light"].settings-root .settings__danger:hover {
 .settings__group-tags::-webkit-scrollbar,
 .settings__filelist ul::-webkit-scrollbar,
 .settings__templates-body::-webkit-scrollbar,
+.aiagent__feed::-webkit-scrollbar,
+.aiagent__code::-webkit-scrollbar,
+.update-notice__notes::-webkit-scrollbar,
 :is(.commands__results,.commands__history,.commands__preview,.commands__content,.commands__emoji,.commands__actions,.commands .snip-select__menu)::-webkit-scrollbar {
   width: 10px;
   height: 10px;
@@ -543,6 +576,9 @@ html[data-app-theme="light"].settings-root .settings__danger:hover {
 .settings__group-tags::-webkit-scrollbar-track,
 .settings__filelist ul::-webkit-scrollbar-track,
 .settings__templates-body::-webkit-scrollbar-track,
+.aiagent__feed::-webkit-scrollbar-track,
+.aiagent__code::-webkit-scrollbar-track,
+.update-notice__notes::-webkit-scrollbar-track,
 :is(.commands__results,.commands__history,.commands__preview,.commands__content,.commands__emoji,.commands__actions,.commands .snip-select__menu)::-webkit-scrollbar-track {
   background: var(--snip-scroll-track);
   border-radius: 999px;
@@ -556,9 +592,17 @@ html[data-app-theme="light"].settings-root .settings__danger:hover {
 .settings__group-tags::-webkit-scrollbar-thumb,
 .settings__filelist ul::-webkit-scrollbar-thumb,
 .settings__templates-body::-webkit-scrollbar-thumb,
+.aiagent__feed::-webkit-scrollbar-thumb,
+.aiagent__code::-webkit-scrollbar-thumb,
+.update-notice__notes::-webkit-scrollbar-thumb,
 :is(.commands__results,.commands__history,.commands__preview,.commands__content,.commands__emoji,.commands__actions,.commands .snip-select__menu)::-webkit-scrollbar-thumb {
   background: var(--snip-scroll-thumb);
   border-radius: 999px;
   border: 2px solid transparent;
   background-clip: padding-box;
+}
+
+.aiagent__feed::-webkit-scrollbar-corner,
+.aiagent__code::-webkit-scrollbar-corner {
+  background: transparent;
 }

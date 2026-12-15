@@ -1215,3 +1215,92 @@ body.settings-body {
 .settings__hotkey-pair .settings__hotkey-input { flex:1; min-width:0; width:0; }
 .settings__hotkey-pair .settings__hotkey-clear { flex:0 0 40px; }
 @media (max-width:800px) { .settings__hotkey-pair { grid-column:1 / -1; } }
+
+/* Запасные модели ИИ: 3 строки с ручками перетаскивания для приоритета */
+.settings__ai-fallbacks {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.settings__ai-fallbacks.is-dragging {
+  cursor: grabbing;
+}
+
+.settings__ai-fallback-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: 10px;
+  transition: transform 180ms cubic-bezier(0.2, 0.9, 0.3, 1);
+  will-change: transform;
+}
+
+.settings__ai-fallback-row.is-dragging {
+  z-index: 3;
+  transition: none;
+  filter: drop-shadow(0 8px 18px rgba(0, 0, 0, 0.38));
+}
+
+.settings__ai-fallback-row.is-dragging input[type="text"] {
+  border-color: #5164f2;
+}
+
+.settings__ai-fallback-handle {
+  flex-shrink: 0;
+  width: 32px;
+  height: 38px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid #3a3a44;
+  border-radius: 8px;
+  background: #18181f;
+  color: #8b8b98;
+  cursor: grab;
+  touch-action: none;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.settings__ai-fallback-handle:hover {
+  background: #23232e;
+  border-color: #4f4f60;
+  color: #e8e8ec;
+}
+
+.settings__ai-fallback-handle:focus-visible {
+  outline: 2px solid #5164f2;
+  outline-offset: 1px;
+}
+
+.settings__ai-fallback-row.is-dragging .settings__ai-fallback-handle,
+.settings__ai-fallback-handle:active {
+  cursor: grabbing;
+  background: #252a42;
+  border-color: #5164f2;
+  color: #f4f4f8;
+}
+
+.settings__ai-fallback-order {
+  flex-shrink: 0;
+  width: 16px;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: #8b8b98;
+}
+
+.settings__ai-fallback-row input[type="text"] {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings__ai-fallback-row {
+    transition: none;
+  }
+}

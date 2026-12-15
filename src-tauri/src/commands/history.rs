@@ -720,7 +720,85 @@ pub async fn snipcast_history_action(
     Ok(())
 }
 const MULTI_PASTE_LEAD_MS: u64 = 280;
+const QUICK_PASTE_LEAD_MS: u64 = 60;
 const MULTI_PASTE_STEP_MS: u64 = 420;
+static QUICK_PASTING: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentClipPreview {
+    pub id: i64,
+    pub title: String,
+    pub kind: String,
+}
+
+fn recent_clips_from_db(
+    db: &Connection,
+    count: usize,
+) -> Result<(Vec<RecentClipPreview>, usize), String> {
+    let total = db
+        .query_row("SELECT COUNT(*) FROM clips", [], |r| r.get::<_, i64>(0))
+        .map_err(|e| e.to_string())?
+        .max(0) as usize;
+    if count == 0 || total == 0 {
+        return Ok((Vec::new(), total));
+    }
+    let mut st = db
+        .prepare("SELECT id, meta FROM clips ORDER BY created DESC, id DESC LIMIT ?1")
+        .map_err(|e| e.to_string())?;
+    let mut rows = st
+        .query_map([count as i64], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .filter_map(|(id, meta)| {
+            let clip = serde_json::from_str::<Clip>(&meta).ok()?;
+            Some(RecentClipPreview {
+                id,
+                title: clip.title,
+                kind: clip.kind,
+            })
+        })
+        .collect::<Vec<_>>();
+    // Вставка идёт от старого к новому.
+    rows.reverse();
+    Ok((rows, total))
+}
+
+pub fn recent_clips(
+    app: &AppHandle,
+    count: usize,
+) -> Result<(Vec<RecentClipPreview>, usize), String> {
+    let state = app.state::<History>();
+    let guard = state.db.lock().unwrap();
+    let db = guard.as_ref().ok_or("История недоступна")?;
+    recent_clips_from_db(db, count)
+}
+
+pub async fn paste_recent(app: AppHandle, count: usize) -> Result<(), String> {
+    if count == 0 {
+        return Ok(());
+    }
+    if QUICK_PASTING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok(());
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            QUICK_PASTING.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = Reset;
+    let (items, _) = recent_clips(&app, count)?;
+    if items.is_empty() {
+        return Ok(());
+    }
+    let ids = items.into_iter().map(|item| item.id).collect::<Vec<_>>();
+    paste_many_into_with_lead(&app, None, ids, QUICK_PASTE_LEAD_MS).await
+}
 
 /// Вставляет несколько записей подряд в прежнее приложение. `ids` приходят уже
 /// в порядке вставки: первая запись вставляется первой.
@@ -737,6 +815,15 @@ async fn paste_many_into(
     app: &AppHandle,
     window: Option<&tauri::WebviewWindow>,
     ids: Vec<i64>,
+) -> Result<(), String> {
+    paste_many_into_with_lead(app, window, ids, MULTI_PASTE_LEAD_MS).await
+}
+
+async fn paste_many_into_with_lead(
+    app: &AppHandle,
+    window: Option<&tauri::WebviewWindow>,
+    ids: Vec<i64>,
+    lead_ms: u64,
 ) -> Result<(), String> {
     if ids.is_empty() {
         return Err("Не выбраны записи для вставки".into());
@@ -776,7 +863,7 @@ async fn paste_many_into(
     }
     let app2 = app.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-        std::thread::sleep(std::time::Duration::from_millis(MULTI_PASTE_LEAD_MS));
+        std::thread::sleep(std::time::Duration::from_millis(lead_ms));
         crate::paste_target::paste_into_previous(&snap);
         for (c, payload) in items.iter().skip(1) {
             // Даём целевому приложению прочитать буфер до следующей записи.
@@ -954,6 +1041,49 @@ mod tests {
             .unwrap();
         }
         assert_eq!(latest_clip_text(&db).unwrap().as_deref(), Some("полный текст"));
+        drop(db);
+        std::fs::remove_file(p).unwrap();
+    }
+    #[test]
+    fn recent_clips_returns_oldest_to_newest_and_ignores_pinned() {
+        let p = std::env::temp_dir().join(format!(
+            "snipcast-history-recent-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&p);
+        let db = open_at(&p).unwrap();
+        let row = |id: i64, title: &str, created: i64, pinned: bool| {
+            serde_json::json!({
+                "id": id, "title": title, "kind": "text", "text": title, "files": [],
+                "source": "", "sourcePath": "", "icon": "", "created": created,
+                "pinned": pinned, "width": 0, "height": 0, "characters": title.chars().count(), "ocr": ""
+            })
+            .to_string()
+        };
+        for (id, title, created, pinned) in [
+            (1i64, "закреп старый", 10i64, true),
+            (2, "первый", 20, false),
+            (3, "второй", 30, false),
+            (4, "третий", 40, false),
+        ] {
+            db.execute(
+                "INSERT INTO clips(id,hash,meta,payload,size,created,pinned) VALUES(?1,?2,?3,'[]',2,?4,?5)",
+                params![id, format!("h{id}"), row(id, title, created, pinned), created, pinned],
+            )
+            .unwrap();
+        }
+        let (two, total) = recent_clips_from_db(&db, 2).unwrap();
+        assert_eq!(total, 4);
+        assert_eq!(
+            two.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(),
+            vec!["второй", "третий"]
+        );
+        let (all, total) = recent_clips_from_db(&db, 10).unwrap();
+        assert_eq!(total, 4);
+        assert_eq!(
+            all.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(),
+            vec!["закреп старый", "первый", "второй", "третий"]
+        );
         drop(db);
         std::fs::remove_file(p).unwrap();
     }

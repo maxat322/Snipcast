@@ -2,6 +2,7 @@
 use crate::{
     data::AppConfig,
     spellcheck::{self, CheckDecision, SessionMemory, SpellPopupView},
+    spellcheck_engines::LocalSpellEngines,
     spellcheck_windows::WinSpellChecker,
     text_suggestions::{self as core, Entry, Hit, Pending, Runtime, Status, View, Word},
 };
@@ -184,7 +185,7 @@ fn consume_hook_key(
             visible
                 && ready
                 && ((mods == 0 && matches!(vk, 13 | 27 | 0x26 | 0x28))
-                    || (mods == 4 && matches!(vk, 0x31..=0x33 | 0x44)))
+                    || (mods == 4 && matches!(vk, 0x31..=0x35 | 0x44)))
         }
         POPUP_SPELL_CORRECTED => {
             visible
@@ -1193,6 +1194,7 @@ fn place(
 struct SpellWord {
     text: String,
     tainted: bool,
+    unanchored: bool,
     raw_len: usize,
 }
 fn key_boundary_delimiter(vk: u32, mods: u32) -> Option<char> {
@@ -1209,14 +1211,31 @@ impl SpellWord {
     fn reset(&mut self) {
         self.text.clear();
         self.tainted = false;
+        self.unanchored = false;
         self.raw_len = 0;
     }
+    fn mark_unanchored(&mut self) {
+        self.text.clear();
+        self.tainted = false;
+        self.unanchored = true;
+        self.raw_len = 0;
+    }
+    #[cfg(test)]
     fn feed_typed_char(
         &mut self,
         c: char,
         suggestions_trigger: &str,
         cfg: &spellcheck::SpellcheckConfig,
     ) -> Option<String> {
+        self.feed_typed_char_info(c, suggestions_trigger, cfg)
+            .map(|(word, _)| word)
+    }
+    fn feed_typed_char_info(
+        &mut self,
+        c: char,
+        suggestions_trigger: &str,
+        cfg: &spellcheck::SpellcheckConfig,
+    ) -> Option<(String, bool)> {
         if !suggestions_trigger.is_empty()
             && suggestions_trigger.contains(c)
             && (self.raw_len == 0 || self.tainted)
@@ -1225,7 +1244,7 @@ impl SpellWord {
             return None;
         }
         if spellcheck::is_trigger_char(c, cfg) {
-            return self.take_word();
+            return self.take_word_info();
         }
         self.push_char(c, suggestions_trigger);
         None
@@ -1239,6 +1258,7 @@ impl SpellWord {
             && !self.tainted
             && matches!(c, '(' | '[' | '{' | '"' | '«' | '„' | '“' | '—' | '–' | '…')
         {
+            self.unanchored = false;
             return;
         }
         if matches!(c, ')' | ']' | '}' | '"' | '»' | '”') {
@@ -1257,18 +1277,24 @@ impl SpellWord {
     }
     fn backspace(&mut self) {
         if self.raw_len == 0 {
+            self.mark_unanchored();
             return;
         }
         self.raw_len -= 1;
         if self.raw_len == 0 {
-            self.reset();
+            self.text.clear();
+            self.tainted = false;
         } else if !self.tainted {
             self.text.pop();
         }
     }
+    #[cfg(test)]
     fn take_word(&mut self) -> Option<String> {
+        self.take_word_info().map(|(word, _)| word)
+    }
+    fn take_word_info(&mut self) -> Option<(String, bool)> {
         let out = if !self.tainted && !self.text.is_empty() {
-            Some(std::mem::take(&mut self.text))
+            Some((std::mem::take(&mut self.text), self.unanchored))
         } else {
             None
         };
@@ -1348,26 +1374,197 @@ impl PendingSpell {
 struct DeferredPunctSpell {
     word: String,
     delimiter: String,
+    unanchored: bool,
     hwnd: usize,
     focus: usize,
     seq: u64,
 }
 
-fn prefix_ends_with_word_delimiter(prefix: &str, word: &str, delimiter: &str) -> bool {
+fn is_spell_boundary_char(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(
+            c,
+            '(' | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '"'
+                | '«'
+                | '»'
+                | '„'
+                | '“'
+                | '”'
+                | '—'
+                | '–'
+                | '…'
+                | ','
+                | ';'
+                | '!'
+                | '?'
+                | '•'
+                | '·'
+                | '→'
+                | '←'
+                | '\u{00AD}'
+                | '\u{200B}'
+                | '\u{200C}'
+                | '\u{200D}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{2060}'
+                | '\u{FEFF}'
+                | '\u{FFFC}'
+                | '\u{FFFD}'
+        )
+}
+
+fn trim_trailing_zero_width(s: &str) -> &str {
+    s.trim_end_matches(|c| {
+        matches!(
+            c,
+            '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{200E}' | '\u{200F}' | '\u{2060}' | '\u{FEFF}'
+        )
+    })
+}
+
+fn strip_spell_delimiter<'a>(prefix: &'a str, delimiter: &str) -> Option<&'a str> {
+    if delimiter.is_empty() {
+        return None;
+    }
+    let prefix = trim_trailing_zero_width(prefix);
+    if delimiter == "\r" || delimiter == "\n" {
+        prefix
+            .strip_suffix("\r\n")
+            .or_else(|| prefix.strip_suffix('\n'))
+            .or_else(|| prefix.strip_suffix('\r'))
+    } else if delimiter == " " {
+        prefix
+            .strip_suffix(' ')
+            .or_else(|| prefix.strip_suffix('\u{00A0}'))
+    } else if let Some(punct) = delimiter.strip_suffix(' ') {
+        let rest = prefix
+            .strip_suffix(' ')
+            .or_else(|| prefix.strip_suffix('\u{00A0}'))?;
+        rest.strip_suffix(punct)
+    } else {
+        prefix.strip_suffix(delimiter)
+    }
+}
+
+fn prefix_ends_with_bounded_word_delimiter(
+    prefix: &str,
+    at_start: bool,
+    word: &str,
+    delimiter: &str,
+) -> bool {
     if word.is_empty() || delimiter.is_empty() {
         return false;
     }
-    if delimiter == "\r" || delimiter == "\n" {
-        let stripped = prefix
-            .strip_suffix("\r\n")
-            .or_else(|| prefix.strip_suffix('\n'))
-            .or_else(|| prefix.strip_suffix('\r'));
-        stripped.is_some_and(|s| s.ends_with(word))
+    let Some(before_delim) = strip_spell_delimiter(prefix, delimiter) else {
+        return false;
+    };
+    let Some(before_word) = before_delim.strip_suffix(word) else {
+        return false;
+    };
+    if before_word.is_empty() {
+        at_start || before_delim.chars().count() < 64
     } else {
-        prefix
-            .strip_suffix(delimiter)
-            .is_some_and(|s| s.ends_with(word))
+        before_word
+            .chars()
+            .next_back()
+            .is_some_and(is_spell_boundary_char)
     }
+}
+
+#[cfg(test)]
+fn prefix_ends_with_word_delimiter(prefix: &str, word: &str, delimiter: &str) -> bool {
+    prefix_ends_with_bounded_word_delimiter(prefix, true, word, delimiter)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReconcileSpellResult {
+    /// Full word recovered at a clean boundary before the delimiter (or pending delimiter).
+    Word(String),
+    /// The full token contains non-word / trigger characters or exceeds the prefix window.
+    TaintedOrTruncated,
+    /// The tracked suffix has not appeared in the editor's UIA/Win32 prefix yet.
+    NotYetInPrefix,
+}
+
+fn extract_spell_word_at_end(
+    before_delim: &str,
+    at_start: bool,
+    tracked: &str,
+    suggestions_trigger: &str,
+) -> ReconcileSpellResult {
+    let before_delim = trim_trailing_zero_width(before_delim);
+    if tracked.is_empty() || !before_delim.ends_with(tracked) {
+        return ReconcileSpellResult::NotYetInPrefix;
+    }
+    let boundary = before_delim
+        .char_indices()
+        .rev()
+        .find(|(_, c)| is_spell_boundary_char(*c));
+    if boundary.is_none() && !at_start && before_delim.chars().count() >= 64 {
+        return ReconcileSpellResult::TaintedOrTruncated;
+    }
+    let token_start = boundary.map(|(i, c)| i + c.len_utf8()).unwrap_or(0);
+    let full_token = &before_delim[token_start..];
+    if full_token.is_empty() || full_token.chars().count() > 64 {
+        return ReconcileSpellResult::TaintedOrTruncated;
+    }
+    if !suggestions_trigger.is_empty()
+        && full_token
+            .chars()
+            .any(|c| suggestions_trigger.contains(c))
+    {
+        return ReconcileSpellResult::TaintedOrTruncated;
+    }
+    if full_token
+        .chars()
+        .any(|c| !c.is_alphabetic() && !matches!(c, '-' | '\'' | '’'))
+    {
+        return ReconcileSpellResult::TaintedOrTruncated;
+    }
+    ReconcileSpellResult::Word(full_token.to_owned())
+}
+
+fn reconcile_spell_word_from_prefix(
+    prefix: &str,
+    at_start: bool,
+    tracked: &str,
+    delimiter: &str,
+    suggestions_trigger: &str,
+    require_delimiter: bool,
+) -> ReconcileSpellResult {
+    if tracked.is_empty() || delimiter.is_empty() {
+        return ReconcileSpellResult::NotYetInPrefix;
+    }
+    if let Some(before_delim) = strip_spell_delimiter(prefix, delimiter) {
+        return extract_spell_word_at_end(before_delim, at_start, tracked, suggestions_trigger);
+    }
+    if require_delimiter {
+        return ReconcileSpellResult::NotYetInPrefix;
+    }
+    // The delimiter key may still be in flight in the target app's input queue right after
+    // the keyboard hook fires; reconcile from the already-rendered word before it.
+    if let Some(bare_punct) = delimiter.strip_suffix(' ') {
+        if !bare_punct.is_empty() {
+            if let Some(before_punct) = prefix.strip_suffix(bare_punct) {
+                return extract_spell_word_at_end(
+                    before_punct,
+                    at_start,
+                    tracked,
+                    suggestions_trigger,
+                );
+            }
+        }
+    }
+    extract_spell_word_at_end(prefix, at_start, tracked, suggestions_trigger)
 }
 
 fn vk_scan_input(vk: u16, scan: u16, extended: bool, up: bool) -> INPUT {
@@ -1600,7 +1797,7 @@ unsafe fn build_spell_replace_plan(
 fn spell_popup_height_css(view: &SpellPopupView) -> i32 {
     match view.mode.as_str() {
         "ambiguous" => {
-            let rows = view.candidates.len().min(3) as i32 + 1;
+            let rows = view.candidates.len().min(5) as i32 + 1;
             60 + rows * 36
         }
         "corrected" => 110,
@@ -1771,6 +1968,12 @@ unsafe fn inject_spell_replacement(
     send_res
 }
 
+enum VerifySpellOutcome {
+    Matched(Target),
+    ExpandedWord(String),
+    Rejected,
+}
+
 unsafe fn verify_spell_target(
     uia: &IUIAutomation,
     hwnd: usize,
@@ -1800,8 +2003,8 @@ unsafe fn verify_spell_target(
         if target.hwnd != hwnd || target.focus != child {
             return None;
         }
-        if let Some((prefix, _)) = target.prefix() {
-            if prefix_ends_with_word_delimiter(&prefix, word, delimiter) {
+        if let Some((prefix, at_start)) = target.prefix() {
+            if prefix_ends_with_bounded_word_delimiter(&prefix, at_start, word, delimiter) {
                 return Some(target);
             }
             if Instant::now() >= deadline {
@@ -1814,6 +2017,83 @@ unsafe fn verify_spell_target(
     }
 }
 
+unsafe fn verify_spell_target_reconciled(
+    uia: &IUIAutomation,
+    hwnd: usize,
+    child: usize,
+    seq: u64,
+    word: &str,
+    delimiter: &str,
+    suggestions_trigger: &str,
+    unanchored: bool,
+    wait_for_delimiter: bool,
+) -> VerifySpellOutcome {
+    let deadline = Instant::now()
+        + if wait_for_delimiter {
+            Duration::from_millis(55)
+        } else {
+            Duration::from_millis(0)
+        };
+    loop {
+        if INPUT_SEQ.load(SeqCst) != seq {
+            return VerifySpellOutcome::Rejected;
+        }
+        let (cur_hwnd, cur_focus, _) = focus();
+        if cur_hwnd != hwnd || cur_focus != child {
+            return VerifySpellOutcome::Rejected;
+        }
+        let Ok(target) = Target::inspect(uia) else {
+            return VerifySpellOutcome::Rejected;
+        };
+        if target.hwnd != hwnd || target.focus != child {
+            return VerifySpellOutcome::Rejected;
+        }
+        if let Some((prefix, at_start)) = target.prefix() {
+            match reconcile_spell_word_from_prefix(
+                &prefix,
+                at_start,
+                word,
+                delimiter,
+                suggestions_trigger,
+                true,
+            ) {
+                ReconcileSpellResult::Word(full) if full == word => {
+                    return VerifySpellOutcome::Matched(target);
+                }
+                ReconcileSpellResult::Word(full) => {
+                    return VerifySpellOutcome::ExpandedWord(full);
+                }
+                ReconcileSpellResult::TaintedOrTruncated => {
+                    return VerifySpellOutcome::Rejected;
+                }
+                ReconcileSpellResult::NotYetInPrefix => {
+                    if Instant::now() >= deadline {
+                        return VerifySpellOutcome::Rejected;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        } else {
+            return if !unanchored && core::backspace_safe(word) {
+                VerifySpellOutcome::Matched(target)
+            } else {
+                VerifySpellOutcome::Rejected
+            };
+        }
+    }
+}
+
+fn extract_spell_replace_targets(rules: &HashMap<String, String>) -> HashSet<String> {
+    rules
+        .values()
+        .filter_map(|v| {
+            let norm = v.trim().to_lowercase();
+            (!norm.is_empty() && !norm.chars().any(|c| c.is_whitespace() || c.is_control()))
+                .then_some(norm)
+        })
+        .collect()
+}
+
 struct Controller {
     app: tauri::AppHandle,
     cfg: AppConfig,
@@ -1823,9 +2103,12 @@ struct Controller {
     word: Word,
     spell_word: SpellWord,
     spell_checker: Option<WinSpellChecker>,
+    local_spell_engines: LocalSpellEngines,
     spell_init_failed: bool,
     spell_dict_words: HashSet<String>,
     spell_replace_rules: HashMap<String, String>,
+    spell_replace_targets: HashSet<String>,
+    spell_known_words: HashSet<String>,
     spell_session: SessionMemory,
     last_correction: Option<LastCorrection>,
     pending_spell: Option<PendingSpell>,
@@ -2014,6 +2297,18 @@ impl Controller {
         TARGET_FOCUS.store(0, SeqCst);
         self.hide();
     }
+    fn rebuild_spell_known_words(&mut self) {
+        let mut known = self.spell_dict_words.clone();
+        known.extend(self.spell_replace_targets.iter().cloned());
+        self.spell_known_words = known;
+    }
+    fn active_suggestions_trigger(&self) -> String {
+        if self.cfg.text_suggestions.enabled && self.cfg.text_suggestions.mode == "trigger" {
+            self.cfg.text_suggestions.trigger.clone()
+        } else {
+            String::new()
+        }
+    }
     fn load_spell_dict_words(&mut self) {
         if let Ok(words) = self
             .app
@@ -2021,6 +2316,7 @@ impl Controller {
             .with_spell_dict(|d| d.list())
         {
             self.spell_dict_words = words.iter().map(|w| w.to_lowercase()).collect();
+            self.rebuild_spell_known_words();
             if let Some(checker) = self.spell_checker.as_mut() {
                 checker.sync_user_words(&words);
             }
@@ -2032,7 +2328,9 @@ impl Controller {
             .state::<Runtime>()
             .with_spell_replace(|r| r.rules_map().clone())
         {
+            self.spell_replace_targets = extract_spell_replace_targets(&rules);
             self.spell_replace_rules = rules;
+            self.rebuild_spell_known_words();
         }
     }
     fn refresh_spell_lists_if_changed(&mut self) {
@@ -2042,6 +2340,7 @@ impl Controller {
             .with_spell_dict(|d| d.reload_if_changed().then(|| d.list()))
         {
             self.spell_dict_words = words.iter().map(|w| w.to_lowercase()).collect();
+            self.rebuild_spell_known_words();
             if let Some(checker) = self.spell_checker.as_mut() {
                 checker.reset_checkers();
                 checker.sync_user_words(&words);
@@ -2054,7 +2353,9 @@ impl Controller {
             .with_spell_replace(|r| r.reload_if_changed().then(|| r.rules_map().clone()))
         {
             let count = rules.len();
+            self.spell_replace_targets = extract_spell_replace_targets(&rules);
             self.spell_replace_rules = rules;
+            self.rebuild_spell_known_words();
             let _ = self.app.emit("snipcast://spellcheck-replace", count);
         }
     }
@@ -2071,6 +2372,7 @@ impl Controller {
                         .with_spell_dict(|d| d.list())
                         .unwrap_or_default();
                     self.spell_dict_words = words.iter().map(|w| w.to_lowercase()).collect();
+                    self.rebuild_spell_known_words();
                     checker.sync_user_words(&words);
                     self.spell_checker = Some(checker);
                     self.spell_status(String::new());
@@ -2086,6 +2388,42 @@ impl Controller {
         }
         self.spell_checker.as_mut()
     }
+    fn warm_active_spell_engine(&mut self) {
+        if !self.cfg.spellcheck.enabled {
+            return;
+        }
+        let engine = self.cfg.spellcheck.engine.clone();
+        if engine == spellcheck::SPELLCHECK_ENGINE_WINDOWS {
+            self.spell_init_failed = false;
+            let _ = self.ensure_spell_checker();
+        } else {
+            match self.local_spell_engines.check_word(&engine, "привет", Some("ru-RU")) {
+                Ok(_) => self.spell_status(String::new()),
+                Err(err) => self.spell_status(err),
+            }
+        }
+    }
+    fn check_word_with_active_engine(&mut self, word: &str) -> Option<Vec<String>> {
+        let engine = self.cfg.spellcheck.engine.clone();
+        if engine == spellcheck::SPELLCHECK_ENGINE_WINDOWS {
+            let checker = self.ensure_spell_checker()?;
+            match checker.check_word(word, None) {
+                Ok(opt) => opt,
+                Err(err) => {
+                    self.spell_status(err);
+                    None
+                }
+            }
+        } else {
+            match self.local_spell_engines.check_word(&engine, word, None) {
+                Ok(opt) => opt,
+                Err(err) => {
+                    self.spell_status(err);
+                    None
+                }
+            }
+        }
+    }
     fn add_word_to_user_dict(&mut self, word: &str) {
         let result = self
             .app
@@ -2094,6 +2432,7 @@ impl Controller {
         match result {
             Ok(Ok(words)) => {
                 self.spell_dict_words = words.iter().map(|w| w.to_lowercase()).collect();
+                self.rebuild_spell_known_words();
                 self.spell_session.clear_word(word);
                 if let Some(checker) = self.spell_checker.as_mut() {
                     checker.add_word(word);
@@ -2185,8 +2524,9 @@ impl Controller {
     }
     unsafe fn check_spell_boundary(
         &mut self,
-        word: String,
+        mut word: String,
         delimiter: String,
+        mut unanchored: bool,
         hwnd: usize,
         child: usize,
         seq: u64,
@@ -2199,203 +2539,270 @@ impl Controller {
             return;
         }
         let can_defer_punct = is_bare_punctuation_delimiter(&delimiter);
-        if INPUT_SEQ.load(SeqCst) != seq {
+        let maybe_defer_punct = |this: &mut Self, word: String, delimiter: String, unanchored: bool| {
             if can_defer_punct && INPUT_SEQ.load(SeqCst) == seq + 1 {
-                self.deferred_punct_spell = Some(DeferredPunctSpell {
+                this.deferred_punct_spell = Some(DeferredPunctSpell {
                     word,
                     delimiter,
+                    unanchored,
                     hwnd,
                     focus: child,
                     seq,
                 });
             }
+        };
+        if INPUT_SEQ.load(SeqCst) != seq {
+            maybe_defer_punct(self, word, delimiter, unanchored);
             return;
         }
-        let target = match self.target.clone() {
-            Some(t) if t.hwnd == hwnd && t.focus == child => t,
-            _ => match Target::inspect(&self.uia) {
-                Ok(t) => {
+        let suggestions_trigger = self.active_suggestions_trigger();
+
+        // Step A: Reconcile the tracked suffix against the live editor prefix before
+        // spellchecking so a missed prefix (e.g. after backspace, click, arrow key, or focus lag)
+        // expands to the full word instead of checking or replacing a partial suffix.
+        let mut reconciled_from_prefix = false;
+        let reconcile_deadline = Instant::now()
+            + if unanchored {
+                Duration::from_millis(40)
+            } else {
+                Duration::from_millis(0)
+            };
+        loop {
+            if INPUT_SEQ.load(SeqCst) != seq {
+                maybe_defer_punct(self, word, delimiter, unanchored);
+                return;
+            }
+            let (cur_hwnd, cur_focus, _) = focus();
+            if cur_hwnd != hwnd || cur_focus != child {
+                return;
+            }
+            let (target, is_fresh) = match Target::inspect(&self.uia) {
+                Ok(t) if t.hwnd == hwnd && t.focus == child => {
                     TARGET_HWND.store(t.hwnd, SeqCst);
                     TARGET_FOCUS.store(t.focus, SeqCst);
                     self.target = Some(t.clone());
-                    t
+                    (Some(t), true)
                 }
-                Err(_) => return,
-            },
-        };
-        if spellcheck::is_excluded_app(&target.process_name, &self.cfg.spellcheck) {
-            return;
-        }
-        self.refresh_spell_lists_if_changed();
-        if self.spell_session.is_ignored(&word) {
-            return;
-        }
-        let lower = word.to_lowercase();
-        let decision = if let Some(replacement) = self.spell_replace_rules.get(&lower) {
-            let fixed = spellcheck::match_case(&word, replacement);
-            if fixed == word {
-                CheckDecision::Valid
-            } else {
-                CheckDecision::AutoCorrect(fixed)
-            }
-        } else {
-            if self.spell_dict_words.contains(&lower)
-                || spellcheck::should_skip_word(&word).is_some()
-            {
+                Ok(_) => return,
+                Err(_) => (
+                    self.target
+                        .clone()
+                        .filter(|t| t.hwnd == hwnd && t.focus == child),
+                    false,
+                ),
+            };
+            let Some(target) = target else {
+                return;
+            };
+            if spellcheck::is_excluded_app(&target.process_name, &self.cfg.spellcheck) {
                 return;
             }
-            let raw_suggestions = {
-                let Some(checker) = self.ensure_spell_checker() else {
-                    return;
-                };
-                match checker.check_word(&word, None) {
-                    Ok(Some(list)) => list,
-                    Ok(None) => return,
-                    Err(err) => {
-                        self.spell_status(err);
+            if !is_fresh {
+                if unanchored && Instant::now() < reconcile_deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                break;
+            }
+            if let Some((prefix, at_start)) = target.prefix() {
+                match reconcile_spell_word_from_prefix(
+                    &prefix,
+                    at_start,
+                    &word,
+                    &delimiter,
+                    &suggestions_trigger,
+                    false,
+                ) {
+                    ReconcileSpellResult::Word(full) => {
+                        word = full;
+                        unanchored = false;
+                        reconciled_from_prefix = true;
+                        break;
+                    }
+                    ReconcileSpellResult::TaintedOrTruncated => {
                         return;
                     }
+                    ReconcileSpellResult::NotYetInPrefix => {
+                        if Instant::now() >= reconcile_deadline {
+                            if unanchored {
+                                maybe_defer_punct(self, word, delimiter, unanchored);
+                                return;
+                            }
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                 }
+            } else {
+                if unanchored {
+                    return;
+                }
+                break;
+            }
+        }
+
+        self.refresh_spell_lists_if_changed();
+
+        for attempt in 0..2 {
+            if self.spell_session.is_ignored(&word) {
+                return;
+            }
+            let lower = word.to_lowercase();
+            let decision = if let Some(replacement) = self.spell_replace_rules.get(&lower) {
+                let fixed = spellcheck::match_case(&word, replacement);
+                if fixed == word {
+                    CheckDecision::Valid
+                } else {
+                    CheckDecision::AutoCorrect(fixed)
+                }
+            } else {
+                if self.spell_known_words.contains(&lower)
+                    || spellcheck::is_custom_freq_word(&lower)
+                    || spellcheck::should_skip_word(&word).is_some()
+                {
+                    return;
+                }
+                let Some(raw_suggestions) = self.check_word_with_active_engine(&word) else {
+                    return;
+                };
+                if INPUT_SEQ.load(SeqCst) != seq {
+                    maybe_defer_punct(self, word, delimiter, unanchored);
+                    return;
+                }
+                spellcheck::decide_live(
+                    &word,
+                    &raw_suggestions,
+                    &self.spell_known_words,
+                    self.spell_session.ignored_set(),
+                )
             };
-            if INPUT_SEQ.load(SeqCst) != seq {
-                if can_defer_punct && INPUT_SEQ.load(SeqCst) == seq + 1 {
-                    self.deferred_punct_spell = Some(DeferredPunctSpell {
-                        word,
+            match decision {
+                CheckDecision::Valid | CheckDecision::Skip(_) => return,
+                CheckDecision::AutoCorrect(fixed) => {
+                    let verified = match verify_spell_target_reconciled(
+                        &self.uia,
+                        hwnd,
+                        child,
+                        seq,
+                        &word,
+                        &delimiter,
+                        &suggestions_trigger,
+                        unanchored && !reconciled_from_prefix,
+                        true,
+                    ) {
+                        VerifySpellOutcome::Matched(t) => t,
+                        VerifySpellOutcome::ExpandedWord(full) if attempt == 0 => {
+                            word = full;
+                            unanchored = false;
+                            reconciled_from_prefix = true;
+                            continue;
+                        }
+                        VerifySpellOutcome::ExpandedWord(_) | VerifySpellOutcome::Rejected => {
+                            maybe_defer_punct(self, word, delimiter, unanchored);
+                            return;
+                        }
+                    };
+                    if !wait_for_modifiers_released(hwnd, child, seq, false) {
+                        maybe_defer_punct(self, word, delimiter, unanchored);
+                        return;
+                    }
+                    if INPUT_SEQ.load(SeqCst) != seq {
+                        maybe_defer_punct(self, word, delimiter, unanchored);
+                        return;
+                    }
+                    if inject_spell_replacement(hwnd, child, seq, &word, &fixed, &delimiter)
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let seq_after = seq;
+                    self.seq = seq_after;
+                    TARGET_HWND.store(hwnd, SeqCst);
+                    TARGET_FOCUS.store(child, SeqCst);
+                    self.last_correction = Some(LastCorrection {
+                        original: word.clone(),
+                        corrected: fixed.clone(),
                         delimiter,
                         hwnd,
                         focus: child,
-                        seq,
+                        seq_after,
+                        at: Instant::now(),
                     });
-                }
-                return;
-            }
-            spellcheck::decide(
-                &word,
-                &raw_suggestions,
-                &self.spell_dict_words,
-                self.spell_session.ignored_set(),
-            )
-        };
-        match decision {
-            CheckDecision::Valid | CheckDecision::Skip(_) => {}
-            CheckDecision::AutoCorrect(fixed) => {
-                let Some(verified) =
-                    verify_spell_target(&self.uia, hwnd, child, seq, &word, &delimiter, true)
-                else {
-                    if can_defer_punct && INPUT_SEQ.load(SeqCst) == seq + 1 {
-                        self.deferred_punct_spell = Some(DeferredPunctSpell {
-                            word,
-                            delimiter,
-                            hwnd,
-                            focus: child,
-                            seq,
-                        });
-                    }
-                    return;
-                };
-                if !wait_for_modifiers_released(hwnd, child, seq, false) {
-                    if can_defer_punct && INPUT_SEQ.load(SeqCst) == seq + 1 {
-                        self.deferred_punct_spell = Some(DeferredPunctSpell {
-                            word,
-                            delimiter,
-                            hwnd,
-                            focus: child,
-                            seq,
-                        });
+                    SPELL_UNDO_ARMED.store(true, SeqCst);
+                    self.sync_punct_space_arm();
+                    if self.cfg.spellcheck.show_popup {
+                        self.show_spell_popup(
+                            &verified,
+                            SpellPopupView {
+                                mode: "corrected".into(),
+                                original: word,
+                                corrected: Some(fixed),
+                                candidates: vec![],
+                                selected: 0,
+                            },
+                            POPUP_SPELL_CORRECTED,
+                            Some(Duration::from_millis(3500)),
+                            false,
+                        );
                     }
                     return;
                 }
-                if INPUT_SEQ.load(SeqCst) != seq {
-                    if can_defer_punct && INPUT_SEQ.load(SeqCst) == seq + 1 {
-                        self.deferred_punct_spell = Some(DeferredPunctSpell {
-                            word,
-                            delimiter,
-                            hwnd,
-                            focus: child,
-                            seq,
-                        });
+                CheckDecision::Ambiguous(candidates) => {
+                    if !self.cfg.spellcheck.show_popup || candidates.is_empty() {
+                        return;
                     }
-                    return;
-                }
-                if inject_spell_replacement(hwnd, child, seq, &word, &fixed, &delimiter).is_err() {
-                    return;
-                }
-                let seq_after = seq;
-                self.seq = seq_after;
-                TARGET_HWND.store(hwnd, SeqCst);
-                TARGET_FOCUS.store(child, SeqCst);
-                self.last_correction = Some(LastCorrection {
-                    original: word.clone(),
-                    corrected: fixed.clone(),
-                    delimiter,
-                    hwnd,
-                    focus: child,
-                    seq_after,
-                    at: Instant::now(),
-                });
-                SPELL_UNDO_ARMED.store(true, SeqCst);
-                self.sync_punct_space_arm();
-                if self.cfg.spellcheck.show_popup {
+                    let verified = match verify_spell_target_reconciled(
+                        &self.uia,
+                        hwnd,
+                        child,
+                        seq,
+                        &word,
+                        &delimiter,
+                        &suggestions_trigger,
+                        unanchored && !reconciled_from_prefix,
+                        true,
+                    ) {
+                        VerifySpellOutcome::Matched(t) => t,
+                        VerifySpellOutcome::ExpandedWord(full) if attempt == 0 => {
+                            word = full;
+                            unanchored = false;
+                            reconciled_from_prefix = true;
+                            continue;
+                        }
+                        VerifySpellOutcome::ExpandedWord(_) | VerifySpellOutcome::Rejected => {
+                            maybe_defer_punct(self, word, delimiter, unanchored);
+                            return;
+                        }
+                    };
+                    self.clear_spell_undo();
+                    let capped: Vec<String> = candidates.into_iter().take(5).collect();
+                    self.pending_spell = Some(PendingSpell {
+                        original: word.clone(),
+                        delimiter,
+                        candidates: capped.clone(),
+                        selected: 0,
+                        hwnd,
+                        focus: child,
+                        seq,
+                        target: verified.clone(),
+                    });
+                    self.seq = seq;
                     self.show_spell_popup(
                         &verified,
                         SpellPopupView {
-                            mode: "corrected".into(),
+                            mode: "ambiguous".into(),
                             original: word,
-                            corrected: Some(fixed),
-                            candidates: vec![],
+                            corrected: None,
+                            candidates: capped,
                             selected: 0,
                         },
-                        POPUP_SPELL_CORRECTED,
-                        Some(Duration::from_millis(3500)),
+                        POPUP_SPELL_AMBIGUOUS,
+                        None,
                         false,
                     );
-                }
-            }
-            CheckDecision::Ambiguous(candidates) => {
-                if !self.cfg.spellcheck.show_popup || candidates.is_empty() {
+                    self.sync_punct_space_arm();
                     return;
                 }
-                let Some(verified) =
-                    verify_spell_target(&self.uia, hwnd, child, seq, &word, &delimiter, true)
-                else {
-                    if can_defer_punct && INPUT_SEQ.load(SeqCst) == seq + 1 {
-                        self.deferred_punct_spell = Some(DeferredPunctSpell {
-                            word,
-                            delimiter,
-                            hwnd,
-                            focus: child,
-                            seq,
-                        });
-                    }
-                    return;
-                };
-                self.clear_spell_undo();
-                let capped: Vec<String> = candidates.into_iter().take(3).collect();
-                self.pending_spell = Some(PendingSpell {
-                    original: word.clone(),
-                    delimiter,
-                    candidates: capped.clone(),
-                    selected: 0,
-                    hwnd,
-                    focus: child,
-                    seq,
-                    target: verified.clone(),
-                });
-                self.seq = seq;
-                self.show_spell_popup(
-                    &verified,
-                    SpellPopupView {
-                        mode: "ambiguous".into(),
-                        original: word,
-                        corrected: None,
-                        candidates: capped,
-                        selected: 0,
-                    },
-                    POPUP_SPELL_AMBIGUOUS,
-                    None,
-                    false,
-                );
-                self.sync_punct_space_arm();
             }
         }
     }
@@ -2426,6 +2833,11 @@ impl Controller {
             && cur_hwnd == lc.hwnd
             && cur_focus == lc.focus
             && INPUT_SEQ.load(SeqCst) == expected_seq;
+        if also_add_dict {
+            // Persist the user's explicit "Добавить в словарь" action immediately so it is never
+            // lost if modifier release or editor verification times out while reverting text.
+            self.add_word_to_user_dict(&lc.original);
+        }
         if !valid_window {
             self.hide();
             if from_consumed_backspace && cur_hwnd == lc.hwnd && cur_focus == lc.focus {
@@ -2465,7 +2877,6 @@ impl Controller {
             return;
         }
         if also_add_dict {
-            self.add_word_to_user_dict(&lc.original);
             return;
         }
         let show_learn = self.spell_session.record_undo(&lc.original);
@@ -2935,7 +3346,7 @@ impl Controller {
                     (27, 0) => {
                         self.hide();
                     }
-                    (0x31..=0x33, 4) => {
+                    (0x31..=0x35, 4) => {
                         let idx = (vk - 0x31) as usize;
                         if idx < pending.candidates.len() {
                             self.choose_spell_candidate(idx, seq, true);
@@ -3063,6 +3474,7 @@ impl Controller {
                     self.check_spell_boundary(
                         deferred.word,
                         format!("{} ", deferred.delimiter),
+                        deferred.unanchored,
                         hwnd,
                         child,
                         seq,
@@ -3095,12 +3507,16 @@ impl Controller {
             self.reset();
         }
         if m & 13 != 0 || matches!(vk, 9 | 27 | 0x21..=0x28 | 0x2e | 0x2d) {
+            let mid_word_nav = m == 0 && matches!(vk, 0x23 | 0x24 | 0x25 | 0x27 | 0x2e);
             self.reset();
+            if mid_word_nav {
+                self.spell_word.mark_unanchored();
+            }
             return;
         }
         if vk == 0x20 || vk == 13 {
             let had_template_popup = !self.hits.is_empty();
-            let completed = self.spell_word.take_word();
+            let completed = self.spell_word.take_word_info();
             self.word.reset();
             self.dirty = false;
             if !self.hits.is_empty() {
@@ -3112,8 +3528,15 @@ impl Controller {
                     && self.cfg.spellcheck.enabled
                     && spellcheck::is_trigger_char(delim, &self.cfg.spellcheck)
                 {
-                    if let Some(word) = completed {
-                        self.check_spell_boundary(word, delim.to_string(), hwnd, child, seq);
+                    if let Some((word, unanchored)) = completed {
+                        self.check_spell_boundary(
+                            word,
+                            delim.to_string(),
+                            unanchored,
+                            hwnd,
+                            child,
+                            seq,
+                        );
                     }
                 }
             }
@@ -3128,7 +3551,7 @@ impl Controller {
                 }
                 Err(e) => {
                     self.word.dismiss();
-                    self.spell_word.reset();
+                    self.spell_word.mark_unanchored();
                     if self.cfg.text_suggestions.enabled {
                         self.status(e.clone());
                     }
@@ -3197,20 +3620,21 @@ impl Controller {
             self.dirty = true;
         }
         if allow_spellcheck {
-            let trig = if self.cfg.text_suggestions.enabled
-                && self.cfg.text_suggestions.mode == "trigger"
-            {
-                self.cfg.text_suggestions.trigger.clone()
-            } else {
-                String::new()
-            };
+            let trig = self.active_suggestions_trigger();
             for c in typed.chars() {
-                if let Some(word) =
+                if let Some((word, unanchored)) =
                     self.spell_word
-                        .feed_typed_char(c, &trig, &self.cfg.spellcheck)
+                        .feed_typed_char_info(c, &trig, &self.cfg.spellcheck)
                 {
                     if !had_template_popup && self.hits.is_empty() && self.pending.is_none() {
-                        self.check_spell_boundary(word, c.to_string(), hwnd, child, seq);
+                        self.check_spell_boundary(
+                            word,
+                            c.to_string(),
+                            unanchored,
+                            hwnd,
+                            child,
+                            seq,
+                        );
                     }
                 }
             }
@@ -3386,6 +3810,7 @@ impl Controller {
             text: text.trim(),
             paths: &paths,
             mutation_started: false,
+            keyboard_selected: false,
         };
         let result = replace_verified(&mut replacement, replace);
         // Once deletion/paste was sent, retrying the form could delete a second word.
@@ -3406,6 +3831,8 @@ impl Controller {
                     native.position as usize,
                     native.position as isize,
                 );
+            } else if replacement.keyboard_selected {
+                let _ = inject(&[extended_key(VK_RIGHT, false), extended_key(VK_RIGHT, true)]);
             } else if let Some(caret) = &fresh.caret {
                 let _ = caret.Select();
             }
@@ -3428,6 +3855,8 @@ impl Controller {
     unsafe fn command(&mut self, cmd: Command) {
         match cmd {
             Command::Configure(c) => {
+                let engine_changed = self.cfg.spellcheck.engine != c.spellcheck.engine
+                    || (!self.cfg.spellcheck.enabled && c.spellcheck.enabled);
                 self.cfg = c;
                 ENABLED.store(
                     self.cfg.text_suggestions.enabled || self.cfg.spellcheck.enabled,
@@ -3444,16 +3873,22 @@ impl Controller {
                 self.pending = None;
                 *self.app.state::<Runtime>().pending.lock().unwrap() = None;
                 self.reload();
+                if engine_changed && self.cfg.spellcheck.enabled {
+                    self.warm_active_spell_engine();
+                }
             }
             Command::SyncDictionary(words) => {
                 self.spell_dict_words = words.iter().map(|w| w.to_lowercase()).collect();
+                self.rebuild_spell_known_words();
                 if let Some(checker) = self.spell_checker.as_mut() {
                     checker.reset_checkers();
                     checker.sync_user_words(&words);
                 }
             }
             Command::SyncReplace(rules) => {
+                self.spell_replace_targets = extract_spell_replace_targets(&rules);
                 self.spell_replace_rules = rules;
+                self.rebuild_spell_known_words();
             }
             Command::Reset => {
                 if self.pending.is_none() {
@@ -3625,6 +4060,7 @@ struct NativeReplacement<'a> {
     text: &'a str,
     paths: &'a [std::path::PathBuf],
     mutation_started: bool,
+    keyboard_selected: bool,
 }
 fn native_after_cut(before: &NativeText, after: &NativeText, word: &str) -> bool {
     let length = match before.kind {
@@ -3688,6 +4124,7 @@ impl ReplacementIo for NativeReplacement<'_> {
                     &self.cfg.text_suggestions.trigger,
                     self.seq,
                 )?;
+                self.keyboard_selected = true;
             }
             Ok(self.word.to_owned())
         }
@@ -3792,13 +4229,26 @@ unsafe fn paste_native(native: &NativeText, hwnd: usize) -> Result<(), String> {
     .map(|_| ())
     .ok_or("Приложение не подтвердило вставку шаблона".into())
 }
+fn shortcut_scan_code(vk: u16) -> u16 {
+    match vk {
+        VK_SHIFT | VK_LSHIFT => 0x2A,
+        VK_RSHIFT => 0x36,
+        VK_CONTROL | VK_LCONTROL | VK_RCONTROL => 0x1D,
+        VK_LEFT => 0x4B,
+        VK_RIGHT => 0x4D,
+        0x43 => 0x2E, // KeyC
+        0x58 => 0x2D, // KeyX
+        0x56 => 0x2F, // KeyV
+        _ => unsafe { (MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) & 0xFF) as u16 },
+    }
+}
 fn key_input(vk: u16, up: bool) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: vk,
-                wScan: 0,
+                wScan: shortcut_scan_code(vk),
                 dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
                 time: 0,
                 dwExtraInfo: INJECT_TAG,
@@ -3810,19 +4260,19 @@ fn selection_inputs(text: &str) -> Result<Vec<INPUT>, String> {
     if text.is_empty() || text.chars().count() > 128 || !core::backspace_safe(text) {
         return Err("Для этого текста требуется доступный текстовый диапазон".into());
     }
-    let mut inputs = vec![key_input(VK_SHIFT, false)];
+    let mut inputs = vec![key_input(VK_LSHIFT, false)];
     for _ in text.chars() {
         inputs.extend([extended_key(VK_LEFT, false), extended_key(VK_LEFT, true)]);
     }
-    inputs.push(key_input(VK_SHIFT, true));
+    inputs.push(key_input(VK_LSHIFT, true));
     Ok(inputs)
 }
 fn append_paste(inputs: &mut Vec<INPUT>) {
     inputs.extend([
-        key_input(VK_CONTROL, false),
+        key_input(VK_LCONTROL, false),
         key_input(0x56, false),
         key_input(0x56, true),
-        key_input(VK_CONTROL, true),
+        key_input(VK_LCONTROL, true),
     ]);
 }
 struct ReplacingGuard;
@@ -3868,7 +4318,7 @@ fn boundary_fragment(copied: &str, word: &str, trigger: &str) -> Option<bool> {
         return Some(false);
     }
     let prefix = copied.strip_suffix(word)?;
-    if prefix == "\r\n" {
+    if matches!(prefix, "\r\n" | "\n\n" | "\r\n\r\n") {
         return Some(true);
     }
     let mut chars = prefix.chars();
@@ -3878,6 +4328,29 @@ fn boundary_fragment(copied: &str, word: &str, trigger: &str) -> Option<bool> {
         return None;
     }
     Some(true)
+}
+// Rich web editors (e.g. TipTap/ProseMirror in Electron) sync DOM selections to
+// internal editor state asynchronously on `selectionchange`. Wait briefly after
+// Shift+Arrow mutations so `copy`/`cut` reads the updated selection instead of
+// a stale pre-arrow selection.
+const SELECTION_SETTLE_MS: u64 = 45;
+unsafe fn wait_selection_settle(
+    target: &Target,
+    seq: u64,
+    duration: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + duration;
+    loop {
+        if !insertion_target_unchanged(target, seq) {
+            return Err("Место ввода изменилось при проверке выделения".into());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        let step = deadline.saturating_duration_since(now).min(Duration::from_millis(8));
+        std::thread::sleep(step);
+    }
 }
 unsafe fn copy_selection(
     target: &Target,
@@ -3896,51 +4369,76 @@ unsafe fn clipboard_shortcut(
     if !insertion_target_unchanged(target, seq) {
         return Err("Место ввода изменилось при проверке выделения".into());
     }
-    let before = GetClipboardSequenceNumber();
-    let sent = if let Some(native) = &target.native {
-        // Pointer-free control commands bypass application hotkey remapping and
-        // acknowledge processing, rather than only queuing a keyboard event.
-        let message = match (native.kind, key) {
-            (NativeKind::Edit, 0x43) => WM_COPY,
-            (NativeKind::Edit, 0x58) => WM_CUT,
-            (NativeKind::Scintilla, 0x43) => 2178, // SCI_COPY
-            (NativeKind::Scintilla, 0x58) => 2177, // SCI_CUT
-            _ => return Err("Неизвестная операция с выделением".into()),
-        };
-        scalar_message(target.focus, message, 0, 0)
-            .map(|_| ())
-            .ok_or("Приложение не подтвердило операцию с командой".into())
-    } else {
-        inject(&[
-            key_input(VK_CONTROL, false),
-            key_input(key, false),
-            key_input(key, true),
-            key_input(VK_CONTROL, true),
-        ])
-    };
-    if let Err(error) = sent {
-        if target.native.is_none() {
-            let _ = inject(&[key_input(key, true), key_input(VK_CONTROL, true)]);
-        }
-        return Err(error);
-    }
+    // Only read-only Copy on non-native editors may retry if the first Copy hit
+    // an asynchronous selection sync lag. Cut (0x58) is strictly sent once.
+    let allow_retry = key == 0x43 && target.native.is_none();
+    let max_attempts = if allow_retry { 3 } else { 1 };
     let deadline = Instant::now() + Duration::from_millis(700);
-    while Instant::now() < deadline {
+    for attempt in 0..max_attempts {
+        if Instant::now() >= deadline {
+            break;
+        }
         if !insertion_target_unchanged(target, seq) {
             return Err("Место ввода изменилось при проверке выделения".into());
         }
-        // Do not open the clipboard until the target has published its copy.
-        // Polling GetText immediately after SendInput can lock the clipboard
-        // while the application's copy/cut handler tries to acquire it.
-        if GetClipboardSequenceNumber() != before {
-            if let Ok(copied) = crate::snipcast_clipboard_read_text() {
-                let after = GetClipboardSequenceNumber();
-                if accept(before, after, &copied) {
-                    return Ok(copied);
+        let before = GetClipboardSequenceNumber();
+        let sent = if let Some(native) = &target.native {
+            // Pointer-free control commands bypass application hotkey remapping and
+            // acknowledge processing, rather than only queuing a keyboard event.
+            let message = match (native.kind, key) {
+                (NativeKind::Edit, 0x43) => WM_COPY,
+                (NativeKind::Edit, 0x58) => WM_CUT,
+                (NativeKind::Scintilla, 0x43) => 2178, // SCI_COPY
+                (NativeKind::Scintilla, 0x58) => 2177, // SCI_CUT
+                _ => return Err("Неизвестная операция с выделением".into()),
+            };
+            scalar_message(target.focus, message, 0, 0)
+                .map(|_| ())
+                .ok_or("Приложение не подтвердило операцию с командой".into())
+        } else {
+            inject(&[
+                key_input(VK_LCONTROL, false),
+                key_input(key, false),
+                key_input(key, true),
+                key_input(VK_LCONTROL, true),
+            ])
+        };
+        if let Err(error) = sent {
+            if target.native.is_none() {
+                let _ = inject(&[key_input(key, true), key_input(VK_LCONTROL, true)]);
+            }
+            return Err(error);
+        }
+        let attempt_deadline = if attempt + 1 < max_attempts {
+            (Instant::now() + Duration::from_millis(200)).min(deadline)
+        } else {
+            deadline
+        };
+        let mut stale_copied = false;
+        while Instant::now() < attempt_deadline {
+            if !insertion_target_unchanged(target, seq) {
+                return Err("Место ввода изменилось при проверке выделения".into());
+            }
+            // Do not open the clipboard until the target has published its copy.
+            // Polling GetText immediately after SendInput can lock the clipboard
+            // while the application's copy/cut handler tries to acquire it.
+            if GetClipboardSequenceNumber() != before {
+                if let Ok(copied) = crate::snipcast_clipboard_read_text() {
+                    let after = GetClipboardSequenceNumber();
+                    if accept(before, after, &copied) {
+                        return Ok(copied);
+                    }
+                    if allow_retry && attempt + 1 < max_attempts && !copied.is_empty() {
+                        stale_copied = true;
+                        break;
+                    }
                 }
             }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        std::thread::sleep(Duration::from_millis(10));
+        if stale_copied && attempt + 1 < max_attempts {
+            wait_selection_settle(target, seq, Duration::from_millis(SELECTION_SETTLE_MS))?;
+        }
     }
     Err(if key == 0x58 {
         "Результат вырезания не подтверждён — вставка и повтор отменены"
@@ -3969,6 +4467,7 @@ unsafe fn select_verified_fallback(
             }
         }
         shift_held = false;
+        wait_selection_settle(target, seq, Duration::from_millis(SELECTION_SETTLE_MS))?;
         copy_selection(target, seq, |before, after, copied| {
             fresh_copy_matches(before, after, copied, word)
         })?;
@@ -3976,26 +4475,36 @@ unsafe fn select_verified_fallback(
         // alphanumeric/trigger prefix must never remain after an expansion.
         shift_held = true;
         inject(&[
-            key_input(VK_SHIFT, false),
+            key_input(VK_LSHIFT, false),
             extended_key(VK_LEFT, false),
             extended_key(VK_LEFT, true),
-            key_input(VK_SHIFT, true),
+            key_input(VK_LSHIFT, true),
         ])?;
         shift_held = false;
-        let candidate = copy_selection(target, seq, |before, after, copied| {
+        wait_selection_settle(target, seq, Duration::from_millis(SELECTION_SETTLE_MS))?;
+        let mut candidate = copy_selection(target, seq, |before, after, copied| {
             before != 0 && after != before && copied.ends_with(word)
         })?;
+        if candidate == word {
+            // Confirm start-of-field once more so an async editor (ProseMirror/TipTap)
+            // cannot mask an expanded selection with a stale pre-Shift+Left copy.
+            wait_selection_settle(target, seq, Duration::from_millis(SELECTION_SETTLE_MS))?;
+            candidate = copy_selection(target, seq, |before, after, copied| {
+                before != 0 && after != before && copied.ends_with(word)
+            })?;
+        }
         match boundary_fragment(&candidate, word, trigger) {
             Some(false) => {}
             Some(true) => {
                 shift_held = true;
                 inject(&[
-                    key_input(VK_SHIFT, false),
+                    key_input(VK_LSHIFT, false),
                     extended_key(VK_RIGHT, false),
                     extended_key(VK_RIGHT, true),
-                    key_input(VK_SHIFT, true),
+                    key_input(VK_LSHIFT, true),
                 ])?;
                 shift_held = false;
+                wait_selection_settle(target, seq, Duration::from_millis(SELECTION_SETTLE_MS))?;
                 copy_selection(target, seq, |before, after, copied| {
                     fresh_copy_matches(before, after, copied, word)
                 })?;
@@ -4009,11 +4518,11 @@ unsafe fn select_verified_fallback(
         Ok(())
     })();
     if shift_held {
-        let _ = inject(&[key_input(VK_SHIFT, true), extended_key(VK_LEFT, true)]);
+        let _ = inject(&[key_input(VK_LSHIFT, true), extended_key(VK_LEFT, true)]);
     }
     // A partial native copy batch may have stopped before releasing Control.
     if result.is_err() {
-        let _ = inject(&[key_input(0x43, true), key_input(VK_CONTROL, true)]);
+        let _ = inject(&[key_input(0x43, true), key_input(VK_LCONTROL, true)]);
         if insertion_target_unchanged(target, seq) {
             // Right collapses our failed selection back to its original end.
             let _ = inject(&[extended_key(VK_RIGHT, false), extended_key(VK_RIGHT, true)]);
@@ -4155,9 +4664,12 @@ fn worker(app: tauri::AppHandle, cfg: AppConfig, rx: mpsc::Receiver<Command>) {
             word: Word::default(),
             spell_word: SpellWord::default(),
             spell_checker: None,
+            local_spell_engines: LocalSpellEngines::new(),
             spell_init_failed: false,
             spell_dict_words: HashSet::new(),
             spell_replace_rules: HashMap::new(),
+            spell_replace_targets: HashSet::new(),
+            spell_known_words: HashSet::new(),
             spell_session: SessionMemory::new(),
             last_correction: None,
             pending_spell: None,
@@ -4185,6 +4697,11 @@ fn worker(app: tauri::AppHandle, cfg: AppConfig, rx: mpsc::Receiver<Command>) {
             SeqCst,
         );
         c.reload();
+        if c.cfg.spellcheck.enabled
+            && c.cfg.spellcheck.engine != spellcheck::SPELLCHECK_ENGINE_WINDOWS
+        {
+            c.warm_active_spell_engine();
+        }
         c.last_files = c.files();
         let mut poll = Instant::now();
         loop {
@@ -4706,8 +5223,14 @@ mod tests {
         assert_eq!(boundary_fragment("вписка", "вписка", "/"), Some(false));
         assert_eq!(boundary_fragment(" вписка", "вписка", "/"), Some(true));
         assert_eq!(boundary_fragment("\r\nвписка", "вписка", "/"), Some(true));
+        assert_eq!(boundary_fragment("\n\nвписка", "вписка", "/"), Some(true));
+        assert_eq!(boundary_fragment("\r\n\r\nвписка", "вписка", "/"), Some(true));
+        assert_eq!(boundary_fragment("\n\nавписка", "вписка", "/"), None);
+        assert_eq!(boundary_fragment("  вписка", "вписка", "/"), None);
 
         let inputs = selection_inputs("/вписка").unwrap();
+        assert_eq!(unsafe { inputs[0].Anonymous.ki.wVk }, VK_LSHIFT);
+        assert_eq!(unsafe { inputs[0].Anonymous.ki.wScan }, 0x2A);
         let left: Vec<_> = inputs
             .iter()
             .filter(|input| unsafe { input.Anonymous.ki.wVk == VK_LEFT })
@@ -4715,10 +5238,22 @@ mod tests {
         assert_eq!(left.len(), 14);
         assert!(left
             .iter()
-            .all(|input| unsafe { input.Anonymous.ki.dwFlags & KEYEVENTF_EXTENDEDKEY != 0 }));
+            .all(|input| unsafe {
+                input.Anonymous.ki.dwFlags & KEYEVENTF_EXTENDEDKEY != 0
+                    && input.Anonymous.ki.wScan == 0x4B
+            }));
         assert!(inputs
             .iter()
             .all(|input| unsafe { input.Anonymous.ki.wVk != VK_BACK }));
+        let mut paste = vec![];
+        append_paste(&mut paste);
+        assert_eq!(unsafe { paste[0].Anonymous.ki.wVk }, VK_LCONTROL);
+        assert_eq!(unsafe { paste[0].Anonymous.ki.wScan }, 0x1D);
+        assert_eq!(unsafe { paste[1].Anonymous.ki.wVk }, 0x56);
+        assert_eq!(unsafe { paste[1].Anonymous.ki.wScan }, 0x2F);
+        assert_eq!(shortcut_scan_code(0x43), 0x2E);
+        assert_eq!(shortcut_scan_code(0x58), 0x2D);
+        assert_eq!(shortcut_scan_code(VK_RIGHT), 0x4D);
     }
     #[test]
     fn unknown_caret_centers_and_form_uses_the_whole_monitor() {
@@ -4932,7 +5467,7 @@ mod tests {
         assert!(!consume_hook_key(0x41, false, false, 0, false, false, POPUP_NONE, true));
         assert!(!consume_hook_key(0x08, false, false, 0, false, false, POPUP_NONE, false));
 
-        // Ambiguous popup requires ready + visible; consumes arrows, Enter, Esc, Alt+1..3, Alt+D only.
+        // Ambiguous popup requires ready + visible; consumes arrows, Enter, Esc, Alt+1..5, Alt+D only.
         for (vk, mods) in [
             (0x26, 0),
             (0x28, 0),
@@ -4941,6 +5476,8 @@ mod tests {
             (0x31, 4),
             (0x32, 4),
             (0x33, 4),
+            (0x34, 4),
+            (0x35, 4),
             (0x44, 4),
         ] {
             assert!(
@@ -4952,7 +5489,7 @@ mod tests {
                 "must not consume before ready for vk={vk:#x}"
             );
         }
-        // Regular typing keys (letters, bare digits, Space, Backspace, Ctrl+D) must pass through!
+        // Regular typing keys (letters, bare digits, Space, Backspace, Ctrl+D, Alt+6) must pass through!
         for (vk, mods) in [
             (0x41, 0),
             (0x44, 0),
@@ -4960,7 +5497,7 @@ mod tests {
             (0x31, 0),
             (0x20, 0),
             (0x08, 0),
-            (0x34, 4),
+            (0x36, 4),
         ] {
             assert!(
                 !consume_hook_key(vk, false, false, mods, true, true, POPUP_SPELL_AMBIGUOUS, false),
@@ -5574,5 +6111,143 @@ mod tests {
             .expect("owner thread pumped and reported visibility");
         assert_eq!(visible_after, 0, "popup HWND must be hidden after queued SW_HIDE");
         owner.join().unwrap();
+    }
+    #[test]
+    fn spell_word_reconciles_partial_suffix_and_rejects_mid_word_boundaries() {
+        // 1. Strict boundary check rejects partial suffixes like "омитил" inside "закомитил "
+        //    so verify_spell_target can never produce corrupted words like "закотметил".
+        assert!(!prefix_ends_with_word_delimiter("закомитил ", "омитил", " "));
+        assert!(!prefix_ends_with_word_delimiter("2. закомитил ", "омитил", " "));
+        assert!(prefix_ends_with_word_delimiter("закомитил ", "закомитил", " "));
+        assert!(prefix_ends_with_word_delimiter("2. закомитил ", "закомитил", " "));
+        assert!(prefix_ends_with_word_delimiter("(закомитил ", "закомитил", " "));
+        assert!(prefix_ends_with_word_delimiter("Привет можно с ", "можно с", " "));
+        assert!(prefix_ends_with_bounded_word_delimiter("закомитил ", false, "закомитил", " "));
+        assert!(!prefix_ends_with_bounded_word_delimiter(
+            &format!("{} ", "а".repeat(65)),
+            false,
+            &"а".repeat(65),
+            " "
+        ));
+        assert!(prefix_ends_with_bounded_word_delimiter(" закомитил ", false, "закомитил", " "));
+        // Chromium / TipTap / ProseMirror invisible boundaries (\u{FFFC}, \u{200B}, \u{FEFF}) and NBSP (\u{00A0}).
+        assert!(prefix_ends_with_bounded_word_delimiter(
+            "предыдущее\u{FFFC}закомитил ",
+            false,
+            "закомитил",
+            " "
+        ));
+        assert!(prefix_ends_with_bounded_word_delimiter(
+            "\u{200B}закомитил\u{00A0}\u{200B}",
+            false,
+            "закомитил",
+            " "
+        ));
+        assert!(prefix_ends_with_bounded_word_delimiter(
+            "Привет закомитил,\u{00A0}",
+            true,
+            "закомитил",
+            ", "
+        ));
+
+        // 2. Reconciliation expands a partial suffix ("омитил") to the full word ("закомитил")
+        //    both after the delimiter arrives and while the delimiter is still in flight.
+        assert_eq!(
+            reconcile_spell_word_from_prefix("закомитил ", true, "омитил", " ", "", true),
+            ReconcileSpellResult::Word("закомитил".into())
+        );
+        assert_eq!(
+            reconcile_spell_word_from_prefix("предыдущее\u{FFFC}закомитил\u{00A0}", false, "омитил", " ", "", true),
+            ReconcileSpellResult::Word("закомитил".into())
+        );
+        assert_eq!(
+            reconcile_spell_word_from_prefix("\u{FEFF}\u{200B}закомитил ", false, "закомитил", " ", "", true),
+            ReconcileSpellResult::Word("закомитил".into())
+        );
+        assert_eq!(
+            reconcile_spell_word_from_prefix("2. закомитил ", true, "л", " ", "", true),
+            ReconcileSpellResult::Word("закомитил".into())
+        );
+        assert_eq!(
+            reconcile_spell_word_from_prefix("закомитил", true, "омитил", " ", "", false),
+            ReconcileSpellResult::Word("закомитил".into())
+        );
+        assert_eq!(
+            reconcile_spell_word_from_prefix("закомитил", true, "омитил", " ", "", true),
+            ReconcileSpellResult::NotYetInPrefix
+        );
+        assert_eq!(
+            reconcile_spell_word_from_prefix("Привет закомитил, ", true, "омитил", ", ", "", true),
+            ReconcileSpellResult::Word("закомитил".into())
+        );
+        assert_eq!(
+            reconcile_spell_word_from_prefix("Привет закомитил,", true, "омитил", ", ", "", false),
+            ReconcileSpellResult::Word("закомитил".into())
+        );
+        assert_eq!(
+            reconcile_spell_word_from_prefix("(закомитил ", true, "омитил", " ", "", true),
+            ReconcileSpellResult::Word("закомитил".into())
+        );
+        assert_eq!(
+            reconcile_spell_word_from_prefix("что-то ", true, "то", " ", "", true),
+            ReconcileSpellResult::Word("что-то".into())
+        );
+
+        // 3. Truncated prefix (>=64 uninterrupted chars without a visible boundary) or tainted tokens
+        //    (files, identifiers, triggers) must be rejected rather than partially replaced.
+        assert_eq!(
+            reconcile_spell_word_from_prefix(
+                &format!("{}омитил ", "а".repeat(60)),
+                false,
+                "омитил",
+                " ",
+                "",
+                true
+            ),
+            ReconcileSpellResult::TaintedOrTruncated
+        );
+        assert_eq!(
+            reconcile_spell_word_from_prefix("закомитил ", false, "омитил", " ", "", true),
+            ReconcileSpellResult::Word("закомитил".into())
+        );
+        assert_eq!(
+            reconcile_spell_word_from_prefix("... закомитил ", false, "омитил", " ", "", true),
+            ReconcileSpellResult::Word("закомитил".into())
+        );
+        for tainted in ["file.омитил ", "foo_омитил ", "123омитил ", "=омитил "] {
+            assert_eq!(
+                reconcile_spell_word_from_prefix(tainted, true, "омитил", " ", "=", true),
+                ReconcileSpellResult::TaintedOrTruncated,
+                "expected TaintedOrTruncated for {tainted:?}"
+            );
+        }
+
+        // 4. SpellWord marks unanchored when backspacing across a boundary (raw_len == 0)
+        //    and clears unanchored once a boundary delimiter completes the token.
+        let mut sw = SpellWord::default();
+        sw.backspace();
+        for c in "омитил".chars() {
+            sw.push_char(c, "=");
+        }
+        assert_eq!(sw.take_word_info(), Some(("омитил".into(), true)));
+        for c in "новое".chars() {
+            sw.push_char(c, "=");
+        }
+        assert_eq!(sw.take_word_info(), Some(("новое".into(), false)));
+
+        // Backspacing all retyped characters after an unanchored start stays unanchored.
+        sw.mark_unanchored();
+        sw.push_char('а', "=");
+        sw.backspace();
+        sw.push_char('б', "=");
+        assert_eq!(sw.take_word_info(), Some(("б".into(), true)));
+
+        // 5. extract_spell_replace_targets collects single-word targets and ignores multi-word phrases.
+        let mut rules = HashMap::new();
+        rules.insert("закомитил".into(), "Закоммитил".into());
+        rules.insert("можнос".into(), "можно с".into());
+        let targets = extract_spell_replace_targets(&rules);
+        assert!(targets.contains("закоммитил"));
+        assert!(!targets.contains("можно с"));
     }
 }

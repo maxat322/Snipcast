@@ -496,7 +496,7 @@ export function CaptureOverlay({ pinEditor }: { pinEditor?: PinAnnotationTarget 
 
   const toolRef = useRef(tool);
   toolRef.current = tool;
-  const textTool = useTextTool({ scene, select: setSelectedId, leaveTool: () => setTool(null),
+  const textTool = useTextTool({ scene, select: setSelectedId,
     nextId: () => idSeqRef.current++, color: drawColor, fontSize: textSize,
     outlineColor:textOutlineColor,outlineWidth:textOutlineEnabled?textOutlineWidth:0,opacity:drawOpacity });
   const textToolRef = useRef(textTool);
@@ -1137,23 +1137,23 @@ export function CaptureOverlay({ pinEditor }: { pinEditor?: PinAnnotationTarget 
     e.preventDefault();
     const pt = { x: e.clientX, y: e.clientY };
 
-    if (textTool.editRef.current) {
-      textTool.commit();
-      return;
-    }
+    const wasEditing = !!textTool.editRef.current;
+    const liveShapes = wasEditing ? textTool.commit() : shapes;
     if (textTool.gestureRef.current) return;
     dragSelectionBeforeRef.current = sel;
     const s = sel;
     const handleEl = t.closest("[data-handle]") as HTMLElement | null;
     if (!pinEditor && s && handleEl) {
+      if (wasEditing) return;
       scene.begin();
       dragRef.current = { mode: "resize", handle: handleEl.dataset.handle as HandleId, orig: s };
       return;
     }
 
     const kpEl = t.closest("[data-kp]") as HTMLElement | null;
-    const sel1 = shapes.find((x) => x.id === selectedId);
+    const sel1 = liveShapes.find((x) => x.id === selectedId);
     if (s && kpEl && sel1) {
+      if (wasEditing) return;
       scene.begin();
       dragRef.current = {
         mode: "shapePoint",
@@ -1166,11 +1166,11 @@ export function CaptureOverlay({ pinEditor }: { pinEditor?: PinAnnotationTarget 
 
     const inside =
       !!s && pt.x >= s.x && pt.x <= s.x + s.w && pt.y >= s.y && pt.y <= s.y + s.h;
-    if (pinEditor && !inside) { textTool.commit(); setSelectedId(null); return; }
+    if (pinEditor && !inside) { setSelectedId(null); return; }
     if (inside && s) {
       // Верхняя фигура под курсором — выбрать и тащить (даже при активном инструменте).
-      for (let i = shapes.length - 1; i >= 0; i--) {
-        const sh = shapes[i]!;
+      for (let i = liveShapes.length - 1; i >= 0; i--) {
+        const sh = liveShapes[i]!;
         if (hitTest(sh, pt)) {
           if (sh.kind === "text") { textTool.beginMove(e, sh); return; }
           scene.begin();
@@ -1180,7 +1180,7 @@ export function CaptureOverlay({ pinEditor }: { pinEditor?: PinAnnotationTarget 
         }
       }
       // Пустое место внутри выделения при активном инструменте — сразу
-      // рисуем новую фигуру (клик не тратится на снятие выбора фигуры).
+      // рисуем новую фигуру/текст (даже если только что завершили ввод предыдущего текста).
       if (tool) {
         setSelectedId(null);
         if (tool === "text") { textTool.beginCreate(e); return; }
@@ -1190,6 +1190,7 @@ export function CaptureOverlay({ pinEditor }: { pinEditor?: PinAnnotationTarget 
         const initial:Shape={ id: nextShapeId(), kind: activeDrawKind(), color: drawColor, thickness: drawThickness, filled:drawFill,opacity:drawOpacity,p1: pt, p2: pt }; draftRef.current=initial;setDraft(initial);
         return;
       }
+      if (wasEditing) return;
       // Инструмент не активен: первый драг снимает выбор фигуры, дальше — рамка.
       if (selectedId != null) {
         setSelectedId(null);
@@ -1210,6 +1211,7 @@ export function CaptureOverlay({ pinEditor }: { pinEditor?: PinAnnotationTarget 
       const initial:Shape={ id: nextShapeId(), kind: activeDrawKind(), color: drawColor, thickness: drawThickness, filled:drawFill,opacity:drawOpacity,p1: pt, p2: pt }; draftRef.current=initial;setDraft(initial);
       return;
     }
+    if (wasEditing) return;
 
     // Фон: тянем новое выделение
     const inf = infoRef.current;

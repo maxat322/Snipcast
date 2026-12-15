@@ -15,11 +15,22 @@ use std::sync::Mutex;
 use chrono::{Local,Timelike};
 
 pub const NOTICE_LABEL:&str="update-notice";
+pub const WHATS_NEW_LABEL:&str="whats-new";
+
+const EMBEDDED_RELEASE_NOTES: &str = include_str!(concat!(env!("OUT_DIR"), "/release_notes.txt"));
+const EMBEDDED_RELEASE_DATE: &str = env!("SNIPCAST_RELEASE_DATE");
+
 #[derive(Default,Serialize,Deserialize)]
 #[serde(default,rename_all="camelCase")]
-struct ScheduleState { last_attempt:Option<String>, skipped_version:Option<String>, dismissed_day:Option<String> }
+struct ScheduleState {
+    last_attempt:Option<String>,
+    skipped_version:Option<String>,
+    dismissed_day:Option<String>,
+    /// Последняя версия, для которой пользователь уже видел окно «Что нового».
+    seen_version:Option<String>,
+}
 #[derive(Default)]
-struct BackgroundState { persisted:ScheduleState,pending:Option<UpdateInfo>,shown:bool }
+struct BackgroundState { persisted:ScheduleState,pending:Option<UpdateInfo>,shown:bool,whats_new_shown:bool }
 #[derive(Default)]
 pub struct UpdateRuntime { check:tauri::async_runtime::Mutex<()>, background:Mutex<BackgroundState> }
 fn schedule_path()->PathBuf {crate::data::snipcast_base_dir().join("update-state.json")}
@@ -33,11 +44,149 @@ fn offer(state:&ScheduleState,info:&UpdateInfo,day:&str)->bool {
     info.available && state.skipped_version.as_deref()!=Some(info.latest_version.as_str()) && state.dismissed_day.as_deref()!=Some(day)
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhatsNewInfo {
+    pub version: String,
+    pub release_date: String,
+    pub notes: String,
+}
+
+/// Убирает заголовок `# Snipcast ...` и служебные строки из `docs/release-<ver>.md`,
+/// оставляя чистое описание изменений для модалки «Что нового».
+fn clean_release_notes(raw: &str) -> String {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| {
+            let t = line.trim();
+            if t.starts_with("# ") {
+                return false;
+            }
+            if t.starts_with("Изменения относительно ") {
+                return false;
+            }
+            if t.starts_with("Дата релиза:") || t.starts_with("Дата:") {
+                return false;
+            }
+            if t.starts_with("Портативная версия для Windows:") {
+                return false;
+            }
+            true
+        })
+        .collect();
+    lines.join("\n").trim().to_string()
+}
+
+fn should_show_whats_new(state: &ScheduleState, current_version: &str, cleaned_notes: &str) -> bool {
+    !cleaned_notes.trim().is_empty() && state.seen_version.as_deref() != Some(current_version)
+}
+
+pub fn current_whats_new_info() -> WhatsNewInfo {
+    WhatsNewInfo {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        release_date: EMBEDDED_RELEASE_DATE.to_string(),
+        notes: clean_release_notes(EMBEDDED_RELEASE_NOTES),
+    }
+}
+
+pub fn maybe_show_whats_new(app: tauri::AppHandle) {
+    // В изолированных QA-прогонах с подменённым SNIPCAST_DATA_DIR не перехватываем фокус,
+    // если показ модалки не запрошен явно через SNIPCAST_SHOW_WHATS_NEW.
+    if std::env::var_os("SNIPCAST_DATA_DIR").is_some()
+        && std::env::var_os("SNIPCAST_SHOW_WHATS_NEW").is_none()
+    {
+        return;
+    }
+    let info = current_whats_new_info();
+    let should_open = {
+        let runtime = app.state::<UpdateRuntime>();
+        let mut bg = runtime.background.lock().unwrap();
+        if bg.whats_new_shown || !should_show_whats_new(&bg.persisted, &info.version, &info.notes) {
+            false
+        } else {
+            bg.whats_new_shown = true;
+            true
+        }
+    };
+    if !should_open {
+        return;
+    }
+    std::thread::spawn(move || {
+        // Короткая пауза после старта трея, чтобы окно открылось плавно и с фокусом.
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        if crate::screenshot::capture_active(&app) {
+            if let Ok(mut bg) = app.state::<UpdateRuntime>().background.lock() {
+                bg.whats_new_shown = false;
+            }
+            return;
+        }
+        let app2 = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let win = if let Some(w) = app2.get_webview_window(WHATS_NEW_LABEL) {
+                Ok(w)
+            } else {
+                tauri::WebviewWindowBuilder::new(
+                    &app2,
+                    WHATS_NEW_LABEL,
+                    tauri::WebviewUrl::App("index.html".into()),
+                )
+                .title(format!("Что нового в Snipcast {}", env!("CARGO_PKG_VERSION")))
+                .inner_size(520.0, 460.0)
+                .decorations(false)
+                .resizable(false)
+                .always_on_top(true)
+                .visible(false)
+                .center()
+                .background_color(tauri::utils::config::Color(27, 27, 31, 255))
+                .build()
+            };
+            match win {
+                Ok(w) => {
+                    crate::screenshot::disable_window_animations(&w);
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+                Err(_) => {
+                    if let Ok(mut bg) = app2.state::<UpdateRuntime>().background.lock() {
+                        bg.whats_new_shown = false;
+                    }
+                }
+            }
+        });
+    });
+}
+
+#[tauri::command]
+pub fn snipcast_whats_new_info() -> WhatsNewInfo {
+    current_whats_new_info()
+}
+
+pub fn dismiss_whats_new(app: &tauri::AppHandle) -> Result<(), String> {
+    {
+        let runtime = app.state::<UpdateRuntime>();
+        let mut bg = runtime.background.lock().map_err(|e| e.to_string())?;
+        bg.persisted.seen_version = Some(env!("CARGO_PKG_VERSION").to_string());
+        persist(&bg.persisted)?;
+        bg.whats_new_shown = false;
+    }
+    if let Some(win) = app.get_webview_window(WHATS_NEW_LABEL) {
+        let _ = win.destroy();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn snipcast_dismiss_whats_new(app: tauri::AppHandle) -> Result<(), String> {
+    dismiss_whats_new(&app)
+}
+
 pub fn start_scheduler(app:tauri::AppHandle) {
     {
         let runtime=app.state::<UpdateRuntime>();let mut bg=runtime.background.lock().unwrap();
         bg.persisted=fs::read(schedule_path()).ok().and_then(|b|serde_json::from_slice(&b).ok()).unwrap_or_default();
     }
+    maybe_show_whats_new(app.clone());
     std::thread::spawn(move || loop {
         let now=Local::now();let day=now.format("%Y-%m-%d").to_string();
         let run={let runtime=app.state::<UpdateRuntime>();let mut bg=runtime.background.lock().unwrap();
@@ -406,5 +555,31 @@ mod tests {
         assert!(!is_newer("0.31.0", "0.32.0"));
         // Неразбираемые версии: считаем обновлением любое отличие.
         assert!(is_newer("weird", "0.32.0"));
+    }
+
+    #[test]
+    fn cleans_release_notes_and_tracks_seen_version() {
+        let raw = "# Snipcast 0.38.0\n\nИзменения относительно 0.37.0.\n\n- Фича 1: описание\n- Фича 2\n\nПортативная версия для Windows: `snipcast.exe`.\n";
+        let cleaned = clean_release_notes(raw);
+        assert_eq!(cleaned, "- Фича 1: описание\n- Фича 2");
+
+        let mut st = ScheduleState::default();
+        assert!(should_show_whats_new(&st, "0.38.0", &cleaned));
+        assert!(!should_show_whats_new(&st, "0.38.0", "   "));
+
+        st.seen_version = Some("0.37.0".into());
+        assert!(should_show_whats_new(&st, "0.38.0", &cleaned));
+
+        st.seen_version = Some("0.38.0".into());
+        assert!(!should_show_whats_new(&st, "0.38.0", &cleaned));
+        assert!(should_show_whats_new(&st, "0.38.1", &cleaned));
+    }
+
+    #[test]
+    fn embedded_release_info_is_populated() {
+        let info = current_whats_new_info();
+        assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+        assert!(!info.release_date.is_empty());
+        assert!(!info.notes.is_empty());
     }
 }

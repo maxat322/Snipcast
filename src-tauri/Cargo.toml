@@ -1,6 +1,6 @@
 [package]
 name = "snipcast"
-version = "0.38.0"
+version = "0.39.0"
 description = "Snipcast — текстовые шаблоны из трея"
 authors = ["you"]
 edition = "2021"
@@ -42,6 +42,7 @@ ort = { version = "2.0.0-rc.13", default-features = false, features = ["load-dyn
 tiny_http = "0.12"
 tauri-plugin-single-instance = "2"
 tauri-plugin-notification = "2"
+spellbook = "0.4.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = { version = "0.25", features = ["elcapitan"] }

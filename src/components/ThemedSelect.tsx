@@ -1,9 +1,10 @@
 import {useEffect,useId,useRef,useState,type KeyboardEvent,type ReactNode} from "react";
 import "./themed-select.css";
 
-export function ThemedSelect({label,value,options,onChange,disabled=false,preferBelow=false}:{label:string;value:string;options:{value:string;label:string;icon?:ReactNode}[];onChange:(value:string)=>void;disabled?:boolean;preferBelow?:boolean}) {
-  const root=useRef<HTMLDivElement>(null),trigger=useRef<HTMLButtonElement>(null),id=useId();
-  const [open,setOpen]=useState(false),[active,setActive]=useState(0),[above,setAbove]=useState(false);
+export function ThemedSelect({label,value,options,onChange,disabled=false,preferBelow=false,onOpenChange}:{label:string;value:string;options:{value:string;label:string;icon?:ReactNode}[];onChange:(value:string)=>void;disabled?:boolean;preferBelow?:boolean;onOpenChange?:(open:boolean)=>void}) {
+  const root=useRef<HTMLDivElement>(null),trigger=useRef<HTMLButtonElement>(null),openRef=useRef(false),id=useId();
+  const [open,setOpenState]=useState(false),[active,setActive]=useState(0),[above,setAbove]=useState(false);
+  const setOpen=(next:boolean)=>{if(openRef.current===next)return;openRef.current=next;setOpenState(next);onOpenChange?.(next);};
   const selected=Math.max(0,options.findIndex(o=>o.value===value));
   const show=()=>{if(disabled)return;const rect=root.current!.getBoundingClientRect();setAbove(!preferBelow&&rect.bottom+options.length*34+16>innerHeight);setActive(selected);setOpen(true);};
   const choose=(index:number)=>{onChange(options[index].value);setOpen(false);trigger.current?.focus();};
@@ -11,6 +12,7 @@ export function ThemedSelect({label,value,options,onChange,disabled=false,prefer
   useEffect(()=>{if(disabled)setOpen(false);},[disabled]);
   useEffect(()=>{if(open)document.getElementById(`${id}-${active}`)?.scrollIntoView({block:"nearest"});},[open,active,id]);
   const key=(e:KeyboardEvent)=>{if(!["ArrowDown","ArrowUp","Enter"," ","Escape","Home","End"].includes(e.key))return;
+    if(e.key==="Escape"&&!open)return;
     e.preventDefault();e.stopPropagation();
     if(e.key==="Escape"){setOpen(false);trigger.current?.focus();return;}
     if(e.key==="Enter"||e.key===" "){if(open)choose(active);else show();return;}

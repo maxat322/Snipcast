@@ -12,6 +12,7 @@ mod applications;
 #[cfg(target_os = "windows")]
 mod clipboard_windows;
 pub mod history;
+pub mod quick_paste;
 pub mod translate;
 pub const WINDOW: &str = "command-tool";
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -30,6 +31,9 @@ impl Default for ItemConfig {
         }
     }
 }
+fn default_true() -> bool {
+    true
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
@@ -38,6 +42,8 @@ pub struct Config {
     pub items: BTreeMap<String, ItemConfig>,
     pub folders: Vec<String>,
     pub clipboard_enabled: bool,
+    #[serde(default = "default_true")]
+    pub clipboard_quick_multi_paste: bool,
     pub retention_days: u32,
     pub storage_mb: u32,
     pub ocr: bool,
@@ -72,6 +78,7 @@ impl Default for Config {
             items,
             folders: vec![],
             clipboard_enabled: true,
+            clipboard_quick_multi_paste: true,
             retention_days: 30,
             storage_mb: 1024,
             ocr: false,
@@ -258,6 +265,7 @@ pub fn apply(app: &AppHandle, cfg: &crate::data::AppConfig) -> Result<(), String
 }
 pub fn hotkeys_changed(a: &crate::data::AppConfig, b: &crate::data::AppConfig) -> bool {
     bindings(a) != bindings(b)
+        || a.commands.clipboard_quick_multi_paste != b.commands.clipboard_quick_multi_paste
 }
 pub fn restore_available(app: &AppHandle, cfg: &crate::data::AppConfig) {
     if let Err(e) = rebind(app, cfg, false) {
@@ -268,8 +276,30 @@ fn rebind(app: &AppHandle, cfg: &crate::data::AppConfig, strict: bool) -> Result
     pause(app);
     let mut added: Vec<String> = vec![];
     let mut errors = vec![];
-    for (id, h) in bindings(cfg) {
+    let all_bindings = bindings(cfg);
+    let chord_binding = if cfg.commands.clipboard_quick_multi_paste {
+        all_bindings
+            .iter()
+            .find(|(id, _)| id == "clipboard")
+            .and_then(|(_, h)| quick_paste::parse_binding(h))
+    } else {
+        None
+    };
+    let chord_owns_clipboard = match quick_paste::configure(app, chord_binding) {
+        Ok(owned) => owned,
+        Err(error) => {
+            if strict {
+                return Err(error);
+            }
+            errors.push(error);
+            false
+        }
+    };
+    for (id, h) in all_bindings {
         if h.is_empty() || crate::mouse_hotkeys::is_mouse(&h) {
+            continue;
+        }
+        if id == "clipboard" && chord_owns_clipboard {
             continue;
         }
         let action = id.clone();
@@ -310,6 +340,7 @@ fn rebind(app: &AppHandle, cfg: &crate::data::AppConfig, strict: bool) -> Result
     }
 }
 pub fn pause(app: &AppHandle) {
+    quick_paste::pause(true);
     crate::mouse_hotkeys::pause(app,crate::mouse_hotkeys::COMMANDS,true);
     // Native shortcut calls can synchronously dispatch back to the UI thread.
     // Never keep our state mutex while waiting for them.
@@ -615,7 +646,7 @@ mod tests {
         assert_eq!(c.retention_days, 30);
         assert_eq!(c.items["emoji"].hotkey, "Alt+E");
         assert!(c.language_usage.is_empty());
-        assert!(c.enabled && c.applications_enabled);
+        assert!(c.enabled && c.applications_enabled && c.clipboard_quick_multi_paste);
     }
     #[test]
     fn group_switches_preserve_items_and_control_bindings() {

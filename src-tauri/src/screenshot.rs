@@ -990,7 +990,7 @@ pub fn show_pin_menu(
         1.0
     };
     let mw = (224.0 * scale).round() as i32;
-    let mh = (164.0 * scale).round() as i32;
+    let mh = (200.0 * scale).round() as i32;
 
     // Не выезжаем за пределы виртуального экрана.
     let (vx, vy, vw, vh) = virtual_screen_rect(app)?;
@@ -1006,6 +1006,8 @@ pub fn show_pin_menu(
     // пересоздание с тем же лейблом гоняется с уничтожением и мерцает — просто
     // переносим окно на новое место.
     if let Some(w) = app.get_webview_window(PINMENU_LABEL) {
+        use tauri::Emitter as _;
+        let _ = w.emit("snipcast://pin-menu-reset", ());
         let _ = w.set_position(PhysicalPosition::new(x, y));
         let _ = w.set_size(PhysicalSize::new(mw as u32, mh as u32));
         let _ = w.show();
@@ -1060,9 +1062,35 @@ pub fn close_pin_menu(app: &AppHandle) {
     }
 }
 
+/// Распознать текст с PNG выбранным движком OCR.
+pub fn recognize_png(png: &[u8], engine: &str, language: &str, quality: &str) -> Result<String, String> {
+    match engine {
+        "paddle" => {
+            #[cfg(target_os = "windows")]
+            {
+                crate::paddle::paddle::recognize(png, quality)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = (png, quality);
+                Err("PaddleOCR доступен только в Windows".to_string())
+            }
+        }
+        _ => crate::ocr::recognize_system(png, language),
+    }
+}
+
+fn require_ocr_text(text: String) -> Result<String, String> {
+    if text.trim().is_empty() {
+        Err("Текст не найден".to_string())
+    } else {
+        Ok(text)
+    }
+}
+
 /// Действие из меню закрепа.
 pub fn pin_menu_action(app: &AppHandle, action: &str) -> Result<(), String> {
-    if action == "copy" || action == "annotate" {
+    if action == "copy" || action == "ocr" || action == "annotate" {
         let (label, file) = {
             let state = app.state::<Mutex<ScreenshotState>>();
             let st = state.lock().map_err(|e| e.to_string())?;
@@ -1073,6 +1101,42 @@ pub fn pin_menu_action(app: &AppHandle, action: &str) -> Result<(), String> {
         if action == "copy" {
             let img = image::open(file).map_err(|e| format!("чтение закрепа: {e}"))?.to_rgba8();
             return copy_image_to_clipboard(&img);
+        }
+        if action == "ocr" {
+            let png = std::fs::read(&file).map_err(|e| format!("чтение закрепа: {e}"))?;
+            let (engine, lang, quality) = {
+                let cfg = app.state::<Mutex<AppConfig>>();
+                let c = cfg.lock().map_err(|e| e.to_string())?;
+                (
+                    c.screenshot_ocr_engine.clone(),
+                    c.screenshot_ocr_language.clone(),
+                    c.screenshot_ocr_quality.clone(),
+                )
+            };
+            let result = recognize_png(&png, &engine, &lang, &quality)
+                .and_then(require_ocr_text)
+                .and_then(|text| crate::rich_clipboard::write_plain_text(&text));
+            use tauri::Emitter as _;
+            match result {
+                Ok(()) => {
+                    let _ = app.emit_to(
+                        label.as_str(),
+                        "snipcast://pin-status",
+                        serde_json::json!({ "kind": "ok", "text": "Текст скопирован" }),
+                    );
+                    return Ok(());
+                }
+                Err(err) => {
+                    if app.get_webview_window(PINMENU_LABEL).is_none() {
+                        let _ = app.emit_to(
+                            label.as_str(),
+                            "snipcast://pin-status",
+                            serde_json::json!({ "kind": "error", "text": err }),
+                        );
+                    }
+                    return Err(err);
+                }
+            }
         }
         use tauri::Emitter as _;
         close_pin_menu(app);
@@ -1801,20 +1865,7 @@ pub fn finalize_job(
             .ocr_language
             .clone()
             .unwrap_or_else(|| cfg.screenshot_ocr_language.clone());
-        text = Some(match engine.as_str() {
-            "paddle" => {
-                #[cfg(target_os = "windows")]
-                {
-                    crate::paddle::paddle::recognize(&png, &cfg.screenshot_ocr_quality)?
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    let _ = &png;
-                    return Err("PaddleOCR доступен только в Windows".to_string());
-                }
-            }
-            _ => crate::ocr::recognize_system(&png, &lang)?,
-        });
+        text = Some(recognize_png(&png, &engine, &lang, &cfg.screenshot_ocr_quality)?);
     }
 
     match job.copy.as_deref() {
@@ -1866,5 +1917,10 @@ mod capture_tests {
             let on_monitor=x<3 || (y>=2 && x>=5);
             assert_eq!(img.get_pixel(x,y).0,if on_monitor{[12,34,56,255]}else{[0,0,0,255]});
         }}
+    }
+    #[test]
+    fn pin_ocr_requires_non_empty_text() {
+        assert_eq!(require_ocr_text("  \n\t ".into()).unwrap_err(), "Текст не найден");
+        assert_eq!(require_ocr_text("Привет 123".into()).unwrap(), "Привет 123");
     }
 }

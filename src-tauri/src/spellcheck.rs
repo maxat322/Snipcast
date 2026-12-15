@@ -21,10 +21,16 @@ const DEFAULT_FREQ_EN: &str = include_str!("../resources/spellcheck_freq_en.txt"
 const FREQ_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const DICT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
+pub const SPELLCHECK_ENGINE_WINDOWS: &str = "windows";
+pub const SPELLCHECK_ENGINE_HUNSPELL: &str = "hunspell";
+pub const SPELLCHECK_ENGINE_SYMSPELL: &str = "symspell";
+pub const SPELLCHECK_ENGINE_HYBRID: &str = "hybrid";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SpellcheckConfig {
     pub enabled: bool,
+    pub engine: String,
     pub trigger_space: bool,
     pub trigger_punctuation: bool,
     pub trigger_enter: bool,
@@ -37,6 +43,7 @@ impl Default for SpellcheckConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            engine: SPELLCHECK_ENGINE_WINDOWS.into(),
             trigger_space: true,
             trigger_punctuation: true,
             trigger_enter: false,
@@ -55,6 +62,15 @@ impl Default for SpellcheckConfig {
 
 pub fn validate(cfg: &AppConfig) -> Result<(), String> {
     let s = &cfg.spellcheck;
+    if !matches!(
+        s.engine.as_str(),
+        SPELLCHECK_ENGINE_WINDOWS
+            | SPELLCHECK_ENGINE_HUNSPELL
+            | SPELLCHECK_ENGINE_SYMSPELL
+            | SPELLCHECK_ENGINE_HYBRID
+    ) {
+        return Err(format!("Неизвестный движок проверки правописания: {}", s.engine));
+    }
     if s.excluded_apps.len() > 100 || s.excluded_apps.iter().any(|x| x.len() > 260) {
         return Err("Слишком большой список исключений".into());
     }
@@ -306,16 +322,20 @@ pub fn match_case(original: &str, replacement: &str) -> String {
 const COST_STANDARD: i32 = 100;
 const COST_TRANSPOSITION: i32 = 40;
 const COST_PHONETIC: i32 = 45;
+const COST_CONSONANT_PHONETIC: i32 = 70;
 const COST_KEYBOARD_ADJACENT: i32 = 50;
 const COST_DOUBLE_LETTER: i32 = 50;
 const COST_EDGE_DOUBLE_LETTER: i32 = 55;
 const COST_INNER_CLUSTER_INSERT: i32 = 68;
 const COST_INNER_INSERT: i32 = 75;
 const COST_INNER_DELETE: i32 = 80;
+const COST_INNER_SYLLABLE_INSERT: i32 = 105;
 const COST_EDGE_INSERT_DELETE: i32 = 105;
+const MAX_AMBIGUOUS_CANDIDATES: usize = 5;
 const PENALTY_FIRST_CHAR: i32 = 45;
 const PENALTY_FINAL_CHAR_SUB: i32 = 35;
 const BONUS_NATIVE_TITLE_CASE: i32 = -30;
+const BONUS_USER_WORD: i32 = -35;
 const PENALTY_WHITESPACE: i32 = 20;
 const PENALTY_LENGTH_DELTA: i32 = 15;
 const TIEBREAKER_PER_RANK: i32 = 3;
@@ -426,7 +446,7 @@ fn is_yo_pair(a: char, b: char) -> bool {
     matches!((a, b), ('е', 'ё') | ('ё', 'е'))
 }
 
-fn is_phonetic_pair(a: char, b: char) -> bool {
+fn is_vowel_phonetic_pair(a: char, b: char) -> bool {
     matches!(
         (a, b),
         ('и', 'е')
@@ -439,7 +459,15 @@ fn is_phonetic_pair(a: char, b: char) -> bool {
             | ('ё', 'е')
             | ('э', 'е')
             | ('е', 'э')
-            | ('б', 'п')
+            | ('ь', 'ъ')
+            | ('ъ', 'ь')
+    )
+}
+
+fn is_consonant_phonetic_pair(a: char, b: char) -> bool {
+    matches!(
+        (a, b),
+        ('б', 'п')
             | ('п', 'б')
             | ('в', 'ф')
             | ('ф', 'в')
@@ -455,8 +483,6 @@ fn is_phonetic_pair(a: char, b: char) -> bool {
             | ('с', 'ц')
             | ('ч', 'щ')
             | ('щ', 'ч')
-            | ('ь', 'ъ')
-            | ('ъ', 'ь')
     )
 }
 
@@ -543,8 +569,11 @@ fn substitution_cost(ca: char, cb: char, i: usize, j: usize, m: usize, n: usize)
     if is_separator_pair(ca, cb) {
         return COST_INNER_DELETE;
     }
-    if is_phonetic_pair(ca, cb) {
+    if is_vowel_phonetic_pair(ca, cb) {
         return COST_PHONETIC;
+    }
+    if is_consonant_phonetic_pair(ca, cb) {
+        return COST_CONSONANT_PHONETIC;
     }
     if is_keyboard_adjacent(ca, cb) {
         return COST_KEYBOARD_ADJACENT;
@@ -659,7 +688,37 @@ pub fn weighted_edit_distance(a: &str, b: &str) -> i32 {
         }
     }
 
-    dp[m * cols + n]
+    let mut best = dp[m * cols + n];
+    if is_single_inner_syllable_omission(&a_chars, &b_chars) {
+        best = best.min(COST_INNER_SYLLABLE_INSERT);
+    }
+    best
+}
+
+/// True when `b` equals `a` with a single contiguous 2-letter alphabetic syllable inserted
+/// inside the word (at least 3 preserved chars on both sides), e.g. `модифи|ци|ровать` or
+/// `оптими|зи|ровать`.
+fn is_single_inner_syllable_omission(a: &[char], b: &[char]) -> bool {
+    if b.len() != a.len() + 2 || a.len() < 6 {
+        return false;
+    }
+    let mut prefix = 0;
+    while prefix < a.len() && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < a.len() && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    if prefix + suffix < a.len() {
+        return false;
+    }
+    let lo = a.len().saturating_sub(suffix).max(3);
+    let hi = prefix.min(a.len() - 3);
+    if lo > hi {
+        return false;
+    }
+    (lo..=hi).any(|k| b[k].is_alphabetic() && b[k + 1].is_alphabetic())
 }
 
 fn is_title_case(s: &str) -> bool {
@@ -724,21 +783,148 @@ fn is_common_single_letter_word(token: &str) -> bool {
     )
 }
 
+fn char_mask(s: &str) -> u64 {
+    let mut mask = 0u64;
+    for c in s.chars() {
+        let bit = match c {
+            'а'..='я' => (c as u32 - 'а' as u32) as u64,
+            'ё' => 32,
+            'a'..='z' => 33 + (c as u32 - 'a' as u32) as u64,
+            '-' => 59,
+            '\'' | '’' => 60,
+            _ => continue,
+        };
+        mask |= 1u64 << bit;
+    }
+    mask
+}
+
+fn script_matches(word_has_cyr: bool, word_has_lat: bool, cand: &str) -> bool {
+    let mut cand_cyr = false;
+    let mut cand_lat = false;
+    for c in cand.chars() {
+        if is_cyrillic(c) {
+            cand_cyr = true;
+        } else if is_latin(c) {
+            cand_lat = true;
+        }
+    }
+    if word_has_cyr && !word_has_lat {
+        cand_cyr && !cand_lat
+    } else if word_has_lat && !word_has_cyr {
+        cand_lat && !cand_cyr
+    } else {
+        true
+    }
+}
+
+fn candidate_max_dist(word_len: usize) -> usize {
+    if word_len >= 4 {
+        2
+    } else {
+        1
+    }
+}
+
+pub fn user_dict_candidates(word: &str, user_dict: &HashSet<String>) -> Vec<String> {
+    if user_dict.is_empty() {
+        return Vec::new();
+    }
+    let lower = word.trim().to_lowercase();
+    let word_len = lower.chars().count();
+    if word_len < 3 {
+        return Vec::new();
+    }
+    let max_dist = candidate_max_dist(word_len);
+    let word_mask = char_mask(&lower);
+    let word_has_cyr = lower.chars().any(is_cyrillic);
+    let word_has_lat = lower.chars().any(is_latin);
+
+    let mut out: Vec<String> = Vec::new();
+    for cand in user_dict {
+        if cand == &lower {
+            continue;
+        }
+        let cand_len = cand.chars().count();
+        if cand_len.abs_diff(word_len) > max_dist {
+            continue;
+        }
+        if !script_matches(word_has_cyr, word_has_lat, cand) {
+            continue;
+        }
+        let cand_mask = char_mask(cand);
+        if (word_mask & !cand_mask).count_ones() as usize > max_dist
+            || (cand_mask & !word_mask).count_ones() as usize > max_dist
+        {
+            continue;
+        }
+        let dist = damerau_levenshtein(&lower, cand);
+        if dist >= 1 && dist <= max_dist {
+            out.push(cand.clone());
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+fn default_freq_ru_set() -> &'static HashSet<String> {
+    static SET: OnceLock<HashSet<String>> = OnceLock::new();
+    SET.get_or_init(|| parse_freq_text(DEFAULT_FREQ_RU).0.into_keys().collect())
+}
+
+fn default_freq_en_set() -> &'static HashSet<String> {
+    static SET: OnceLock<HashSet<String>> = OnceLock::new();
+    SET.get_or_init(|| parse_freq_text(DEFAULT_FREQ_EN).0.into_keys().collect())
+}
+
+fn build_freq_buckets(map: &HashMap<String, u32>) -> Vec<Vec<(String, u64)>> {
+    let mut buckets: Vec<Vec<(String, u64)>> = vec![Vec::new(); MAX_WORD_CHARS + 1];
+    for word in map.keys() {
+        let len = word.chars().count();
+        if (2..=MAX_WORD_CHARS).contains(&len) {
+            buckets[len].push((word.clone(), char_mask(word)));
+        }
+    }
+    buckets
+}
+
+fn extract_custom_words(
+    map: &HashMap<String, u32>,
+    defaults: &HashSet<String>,
+) -> HashSet<String> {
+    map.keys()
+        .filter(|w| !defaults.contains(w.as_str()))
+        .cloned()
+        .collect()
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FrequencyTable {
     ru: HashMap<String, u32>,
     ru_yo_folded: HashMap<String, u32>,
+    ru_custom: HashSet<String>,
+    ru_buckets: Vec<Vec<(String, u64)>>,
     en: HashMap<String, u32>,
+    en_custom: HashSet<String>,
+    en_buckets: Vec<Vec<(String, u64)>>,
 }
 
 impl FrequencyTable {
     pub fn from_texts(ru_text: &str, en_text: &str) -> Self {
         let (ru, ru_yo_folded) = parse_freq_text(ru_text);
         let (en, _) = parse_freq_text(en_text);
+        let ru_custom = extract_custom_words(&ru, default_freq_ru_set());
+        let en_custom = extract_custom_words(&en, default_freq_en_set());
+        let ru_buckets = build_freq_buckets(&ru);
+        let en_buckets = build_freq_buckets(&en);
         Self {
             ru,
             ru_yo_folded,
+            ru_custom,
+            ru_buckets,
             en,
+            en_custom,
+            en_buckets,
         }
     }
 
@@ -748,13 +934,76 @@ impl FrequencyTable {
 
     pub fn replace_ru(&mut self, ru_text: &str) {
         let (ru, ru_yo_folded) = parse_freq_text(ru_text);
+        self.ru_custom = extract_custom_words(&ru, default_freq_ru_set());
+        self.ru_buckets = build_freq_buckets(&ru);
         self.ru = ru;
         self.ru_yo_folded = ru_yo_folded;
     }
 
     pub fn replace_en(&mut self, en_text: &str) {
         let (en, _) = parse_freq_text(en_text);
+        self.en_custom = extract_custom_words(&en, default_freq_en_set());
+        self.en_buckets = build_freq_buckets(&en);
         self.en = en;
+    }
+
+    pub fn is_custom_word(&self, word: &str) -> bool {
+        let lower = word.trim().to_lowercase();
+        !lower.is_empty() && (self.ru_custom.contains(&lower) || self.en_custom.contains(&lower))
+    }
+
+    pub fn custom_candidates(&self, word: &str) -> Vec<String> {
+        let lower = word.trim().to_lowercase();
+        if lower.chars().any(is_cyrillic) {
+            user_dict_candidates(&lower, &self.ru_custom)
+        } else if lower.chars().any(is_latin) {
+            user_dict_candidates(&lower, &self.en_custom)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Searches the full frequency table for single-typo (`dist == 1`, `edit_score <= 80`)
+    /// candidates that Windows COM `ISpellChecker::Suggest` may have omitted from its top-15 list.
+    pub fn close_freq_candidates(&self, word: &str) -> Vec<String> {
+        let lower = word.trim().to_lowercase();
+        let word_len = lower.chars().count();
+        if word_len < 4 || word_len > MAX_WORD_CHARS {
+            return Vec::new();
+        }
+        let buckets = if lower.chars().any(is_cyrillic) {
+            &self.ru_buckets
+        } else if lower.chars().any(is_latin) {
+            &self.en_buckets
+        } else {
+            return Vec::new();
+        };
+        if buckets.is_empty() {
+            return Vec::new();
+        }
+        let word_mask = char_mask(&lower);
+        let lo = word_len.saturating_sub(1);
+        let hi = (word_len + 1).min(buckets.len() - 1);
+        let mut out: Vec<String> = Vec::new();
+        for bucket in &buckets[lo..=hi] {
+            for (cand, cand_mask) in bucket {
+                if (word_mask & !cand_mask).count_ones() > 1
+                    || (cand_mask & !word_mask).count_ones() > 1
+                {
+                    continue;
+                }
+                if cand == &lower {
+                    continue;
+                }
+                if damerau_levenshtein(&lower, cand) == 1
+                    && weighted_edit_distance(&lower, cand) <= 80
+                {
+                    out.push(cand.clone());
+                }
+            }
+        }
+        out.sort_unstable();
+        out
     }
 
     pub fn ru_len(&self) -> usize {
@@ -915,6 +1164,7 @@ impl FrequencyStore {
             if let Ok(text) = fs::read_to_string(&self.ru_path) {
                 self.table.replace_ru(&text);
                 self.ru_stamp = cur_ru;
+                FREQ_GENERATION.fetch_add(1, Ordering::Relaxed);
             }
         }
 
@@ -923,6 +1173,7 @@ impl FrequencyStore {
             if let Ok(text) = fs::read_to_string(&self.en_path) {
                 self.table.replace_en(&text);
                 self.en_stamp = cur_en;
+                FREQ_GENERATION.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -944,6 +1195,69 @@ impl FrequencyStore {
 }
 
 static GLOBAL_FREQ: OnceLock<Mutex<FrequencyStore>> = OnceLock::new();
+static FREQ_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn freq_generation() -> u64 {
+    FREQ_GENERATION.load(Ordering::Relaxed)
+}
+
+pub(crate) fn freq_entries_snapshot() -> (Vec<(String, u32)>, Vec<(String, u32)>) {
+    with_global_frequency(false, |store| {
+        let ru: Vec<(String, u32)> = store
+            .table
+            .ru
+            .iter()
+            .map(|(w, &r)| (w.clone(), r))
+            .collect();
+        let en: Vec<(String, u32)> = store
+            .table
+            .en
+            .iter()
+            .map(|(w, &r)| (w.clone(), r))
+            .collect();
+        (ru, en)
+    })
+}
+
+/// Generates high-signal Russian syllable-omission candidates that spellcheckers
+/// commonly miss (e.g. `модифировать` -> `модифицировать`, `оптимировать` -> `оптимизировать`,
+/// `конфигуровать` -> `конфигурировать`). Every probe must be verified against a dictionary.
+pub(crate) fn russian_syllable_omission_probes(word: &str) -> Vec<String> {
+    let lower = word.to_lowercase();
+    if lower.chars().count() < 7 {
+        return Vec::new();
+    }
+    const PATTERNS: &[(&str, &[&str])] = &[
+        ("фиров", &["фициров"]),
+        ("фиру", &["фициру"]),
+        ("иров", &["изиров", "ициров", "илиров", "иниров", "ириров"]),
+        ("иру", &["изиру", "ициру", "илиру", "иниру", "ириру"]),
+        ("уров", &["уриров"]),
+        ("уру", &["уриру"]),
+        ("гров", &["гриров"]),
+        ("гру", &["гриру"]),
+        ("тров", &["триров"]),
+        ("тру", &["триру"]),
+    ];
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for &(needle, replacements) in PATTERNS {
+        if let Some(pos) = lower.rfind(needle) {
+            if pos == 0 {
+                continue;
+            }
+            let prefix = &lower[..pos];
+            let rest = &lower[pos + needle.len()..];
+            for &rep in replacements {
+                let cand = format!("{prefix}{rep}{rest}");
+                if cand != lower && seen.insert(cand.clone()) {
+                    out.push(cand);
+                }
+            }
+        }
+    }
+    out
+}
 
 fn with_global_frequency<R>(force_reload: bool, f: impl FnOnce(&FrequencyStore) -> R) -> R {
     let store_mutex = GLOBAL_FREQ.get_or_init(|| {
@@ -966,6 +1280,14 @@ pub fn freq_info() -> FreqDictInfo {
 
 pub fn reload_frequency() -> FreqDictInfo {
     with_global_frequency(true, FrequencyStore::info)
+}
+
+pub fn is_custom_freq_word(word: &str) -> bool {
+    with_global_frequency(false, |store| store.table.is_custom_word(word))
+}
+
+pub fn close_freq_candidates(word: &str) -> Vec<String> {
+    with_global_frequency(false, |store| store.table.close_freq_candidates(word))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -992,13 +1314,32 @@ pub fn rank_suggestions_with_freq(
     raw_suggestions: &[String],
     freq: &FrequencyTable,
 ) -> Vec<RankedSuggestion> {
+    rank_suggestions_with_user_dict(word, raw_suggestions, &HashSet::new(), freq)
+}
+
+pub fn rank_suggestions_with_user_dict(
+    word: &str,
+    raw_suggestions: &[String],
+    user_dict: &HashSet<String>,
+    freq: &FrequencyTable,
+) -> Vec<RankedSuggestion> {
+    rank_suggestions_internal(word, raw_suggestions, user_dict, freq, false)
+}
+
+fn rank_suggestions_internal(
+    word: &str,
+    raw_suggestions: &[String],
+    user_dict: &HashSet<String>,
+    freq: &FrequencyTable,
+    include_close_freq: bool,
+) -> Vec<RankedSuggestion> {
     let lower = word.to_lowercase();
     let word_len = lower.chars().count();
     let word_is_title = is_title_case(word);
     let word_has_yo = lower.contains('ё');
 
     // Windows ISpellChecker mirrors Title Case onto every suggestion when the input is Title Case;
-    // native Title Case bonus only applies when candidates actually preserve lowercase vs Title Case.
+    // native Title Case bonus only applies when COM candidates actually preserve lowercase vs Title Case.
     let has_lowercase_cand = raw_suggestions.iter().any(|s| {
         s.trim()
             .chars()
@@ -1020,22 +1361,37 @@ pub fn rank_suggestions_with_freq(
             .collect()
     };
 
+    let extra_user_words = user_dict_candidates(&lower, user_dict);
+    let extra_custom_freq = freq.custom_candidates(&lower);
+    let extra_close_freq = if include_close_freq {
+        freq.close_freq_candidates(&lower)
+    } else {
+        Vec::new()
+    };
+
     let mut seen = HashSet::new();
     let mut candidates: Vec<RankedSuggestion> = Vec::new();
-    for (idx, raw) in raw_suggestions.iter().enumerate() {
-        let trimmed = raw.trim();
+
+    let mut consider = |text: &str, com_rank: Option<usize>, force_user_word: bool| {
+        let trimmed = text.trim();
         if trimmed.is_empty() {
-            continue;
+            return;
         }
         let cand_lower = trimmed.to_lowercase();
         if cand_lower == lower {
-            continue;
+            return;
         }
-        if !word_has_yo && !cand_lower.contains('ё') && yo_folded_forms.contains(&cand_lower) {
-            continue;
+        let is_user_word =
+            force_user_word || user_dict.contains(&cand_lower) || freq.is_custom_word(&cand_lower);
+        if !is_user_word
+            && !word_has_yo
+            && !cand_lower.contains('ё')
+            && yo_folded_forms.contains(&cand_lower)
+        {
+            return;
         }
         if !seen.insert(cand_lower.clone()) {
-            continue;
+            return;
         }
 
         let dist = damerau_levenshtein(&lower, &cand_lower);
@@ -1044,9 +1400,14 @@ pub fn rank_suggestions_with_freq(
         let len_delta = (word_len as i32 - cand_len as i32).abs();
 
         let edit_score = weighted_edit_distance(&lower, &cand_lower);
-        let freq_bonus = freq.bonus_for_candidate(&cand_lower);
+        let base_freq_bonus = freq.bonus_for_candidate(&cand_lower);
+        let freq_bonus = if is_user_word {
+            base_freq_bonus.min(BONUS_USER_WORD)
+        } else {
+            base_freq_bonus
+        };
         let mut score = edit_score + freq_bonus;
-        if word_is_title && has_lowercase_cand && is_title_case(trimmed) {
+        if com_rank.is_some() && word_is_title && has_lowercase_cand && is_title_case(trimmed) {
             score += BONUS_NATIVE_TITLE_CASE;
         }
         if has_ws {
@@ -1055,7 +1416,12 @@ pub fn rank_suggestions_with_freq(
         if len_delta >= 2 {
             score += (len_delta - 1) * PENALTY_LENGTH_DELTA;
         }
-        score += (idx as i32) * TIEBREAKER_PER_RANK;
+        let raw_idx = if is_user_word {
+            0
+        } else {
+            com_rank.unwrap_or(0)
+        };
+        score += (raw_idx as i32) * TIEBREAKER_PER_RANK;
 
         candidates.push(RankedSuggestion {
             text: trimmed.to_string(),
@@ -1064,8 +1430,21 @@ pub fn rank_suggestions_with_freq(
             freq_bonus,
             dist,
             has_ws,
-            raw_idx: idx,
+            raw_idx,
         });
+    };
+
+    for (idx, raw) in raw_suggestions.iter().enumerate() {
+        consider(raw, Some(idx), false);
+    }
+    for w in &extra_user_words {
+        consider(w, None, true);
+    }
+    for w in &extra_custom_freq {
+        consider(w, None, true);
+    }
+    for w in &extra_close_freq {
+        consider(w, None, false);
     }
 
     candidates.sort_by_key(|c| (c.score, c.dist, c.raw_idx));
@@ -1077,6 +1456,27 @@ pub fn decide(
     raw_suggestions: &[String],
     user_dict: &HashSet<String>,
     session_ignored: &HashSet<String>,
+) -> CheckDecision {
+    decide_internal(word, raw_suggestions, user_dict, session_ignored, false)
+}
+
+/// Live spellcheck decision that also consults single-typo (`dist == 1`, `edit_score <= 80`)
+/// frequency-dictionary candidates in addition to Windows COM, `user_dict`, and custom freq words.
+pub fn decide_live(
+    word: &str,
+    raw_suggestions: &[String],
+    user_dict: &HashSet<String>,
+    session_ignored: &HashSet<String>,
+) -> CheckDecision {
+    decide_internal(word, raw_suggestions, user_dict, session_ignored, true)
+}
+
+fn decide_internal(
+    word: &str,
+    raw_suggestions: &[String],
+    user_dict: &HashSet<String>,
+    session_ignored: &HashSet<String>,
+    include_close_freq: bool,
 ) -> CheckDecision {
     let lower = word.to_lowercase();
     if user_dict.contains(&lower) {
@@ -1090,7 +1490,14 @@ pub fn decide(
     }
 
     with_global_frequency(false, |store| {
-        decide_with_freq(word, raw_suggestions, user_dict, session_ignored, &store.table)
+        decide_with_freq_internal(
+            word,
+            raw_suggestions,
+            user_dict,
+            session_ignored,
+            &store.table,
+            include_close_freq,
+        )
     })
 }
 
@@ -1101,8 +1508,19 @@ pub fn decide_with_freq(
     session_ignored: &HashSet<String>,
     freq: &FrequencyTable,
 ) -> CheckDecision {
+    decide_with_freq_internal(word, raw_suggestions, user_dict, session_ignored, freq, false)
+}
+
+fn decide_with_freq_internal(
+    word: &str,
+    raw_suggestions: &[String],
+    user_dict: &HashSet<String>,
+    session_ignored: &HashSet<String>,
+    freq: &FrequencyTable,
+    include_close_freq: bool,
+) -> CheckDecision {
     let lower = word.to_lowercase();
-    if user_dict.contains(&lower) {
+    if user_dict.contains(&lower) || freq.is_custom_word(&lower) {
         return CheckDecision::Valid;
     }
     if session_ignored.contains(&lower) {
@@ -1112,7 +1530,8 @@ pub fn decide_with_freq(
         return CheckDecision::Skip(reason);
     }
 
-    let candidates = rank_suggestions_with_freq(word, raw_suggestions, freq);
+    let candidates =
+        rank_suggestions_internal(word, raw_suggestions, user_dict, freq, include_close_freq);
     if candidates.is_empty() {
         return CheckDecision::Valid;
     }
@@ -1139,7 +1558,7 @@ pub fn decide_with_freq(
 
     let ambiguous = candidates
         .into_iter()
-        .take(3)
+        .take(MAX_AMBIGUOUS_CANDIDATES)
         .map(|c| match_case(word, &c.text))
         .collect();
     CheckDecision::Ambiguous(ambiguous)
@@ -1899,15 +2318,29 @@ mod tests {
             CheckDecision::Ambiguous(vec!["привет".into()])
         );
 
-        // Tied dist == 1 candidates -> Ambiguous (capped at 3)
+        // Tied dist == 1 candidates -> Ambiguous (capped at 5)
         assert_eq!(
-            decide(
+            decide_with_freq(
                 "Кют",
-                &["кот".into(), "кит".into(), "кат".into(), "кут".into()],
+                &[
+                    "кот".into(),
+                    "кит".into(),
+                    "кат".into(),
+                    "кут".into(),
+                    "кэт".into(),
+                    "кят".into(),
+                ],
                 &dict,
-                &ignored
+                &ignored,
+                &FrequencyTable::default()
             ),
-            CheckDecision::Ambiguous(vec!["Кот".into(), "Кит".into(), "Кат".into()])
+            CheckDecision::Ambiguous(vec![
+                "Кот".into(),
+                "Кит".into(),
+                "Кат".into(),
+                "Кут".into(),
+                "Кэт".into(),
+            ])
         );
 
         // Whitespace candidate vs single-word candidate -> Ambiguous (prefers single-word first)
@@ -2743,5 +3176,175 @@ mod tests {
         assert_eq!(val["enCount"], 18_000);
         let roundtrip: FreqDictInfo = serde_json::from_value(val).unwrap();
         assert_eq!(roundtrip, info);
+    }
+
+    #[test]
+    fn user_dictionary_and_custom_freq_words_generate_ranked_suggestions() {
+        let empty = HashSet::new();
+        let com_raw: Vec<String> = ["закосите", "закормите", "знакомите"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        // 1. Adding "закоммитил" to user dictionary makes "закомитил" suggest/autocorrect to "закоммитил"
+        //    instead of Windows COM's unrelated ["закосите", "закормите", "знакомите"].
+        let mut dict = HashSet::new();
+        dict.insert("закоммитил".to_string());
+        dict.insert("снипкаст".to_string());
+        dict.insert("snipcast".to_string());
+
+        let ranked = rank_suggestions_with_user_dict(
+            "закомитил",
+            &com_raw,
+            &dict,
+            &FrequencyTable::default(),
+        );
+        assert_eq!(ranked[0].text, "закоммитил", "ranked={ranked:?}");
+        assert_eq!(ranked[0].dist, 1);
+        assert_eq!(ranked[0].edit_score, COST_DOUBLE_LETTER);
+        assert_eq!(ranked[0].freq_bonus, BONUS_USER_WORD);
+        assert_eq!(
+            decide("закомитил", &com_raw, &dict, &empty),
+            CheckDecision::AutoCorrect("закоммитил".into())
+        );
+        // Preserves Title Case and handles 2-typo variants
+        assert_eq!(
+            decide("Закомитил", &com_raw, &dict, &empty),
+            CheckDecision::AutoCorrect("Закоммитил".into())
+        );
+        assert_eq!(
+            decide("зокомитил", &com_raw, &dict, &empty),
+            CheckDecision::AutoCorrect("закоммитил".into())
+        );
+        // Works even when Windows COM returns zero suggestions for a jargon word
+        assert_eq!(
+            decide("снипкат", &[], &dict, &empty),
+            CheckDecision::AutoCorrect("снипкаст".into())
+        );
+        assert_eq!(
+            decide("snipcat", &[], &dict, &empty),
+            CheckDecision::AutoCorrect("snipcast".into())
+        );
+        // Exact user dictionary word remains Valid
+        assert_eq!(
+            decide("закоммитил", &com_raw, &dict, &empty),
+            CheckDecision::Valid
+        );
+
+        // 2. Adding "закоммитил" only to frequency dictionary (custom non-default word) also works:
+        //    verbatim is Valid and typos suggest/autocorrect to "закоммитил".
+        let custom_freq = FrequencyTable::from_texts("работа\nзакоммитил\n", "hello\nsnipcast\n");
+        assert!(custom_freq.is_custom_word("закоммитил"));
+        assert!(custom_freq.is_custom_word("snipcast"));
+        assert!(!custom_freq.is_custom_word("работа"));
+        assert!(!custom_freq.is_custom_word("hello"));
+
+        assert_eq!(
+            decide_with_freq("закоммитил", &com_raw, &empty, &empty, &custom_freq),
+            CheckDecision::Valid
+        );
+        assert_eq!(
+            decide_with_freq("закомитил", &com_raw, &empty, &empty, &custom_freq),
+            CheckDecision::AutoCorrect("закоммитил".into())
+        );
+        assert_eq!(
+            decide_with_freq("snipcat", &[], &empty, &empty, &custom_freq),
+            CheckDecision::AutoCorrect("snipcast".into())
+        );
+
+        // 3. No duplicate when word is present in BOTH user_dict and custom_freq (and/or COM)
+        let both_ranked =
+            rank_suggestions_with_user_dict("закомитил", &com_raw, &dict, &custom_freq);
+        assert_eq!(
+            both_ranked
+                .iter()
+                .filter(|c| c.text.eq_ignore_ascii_case("закоммитил"))
+                .count(),
+            1
+        );
+
+        // 4. Safety: short harsh edit against user_dict still stays Ambiguous, never blind AutoCorrect
+        let mut short_dict = HashSet::new();
+        short_dict.insert("бот".to_string());
+        assert_eq!(
+            decide_with_freq("кют", &[], &short_dict, &empty, &FrequencyTable::default()),
+            CheckDecision::Valid // dist("кют", "бот") == 2 > max_dist(3) == 1
+        );
+        short_dict.insert("кят".to_string());
+        assert_eq!(
+            decide_with_freq("кют", &[], &short_dict, &empty, &FrequencyTable::default()),
+            CheckDecision::Ambiguous(vec!["кят".into()]) // edit_score=100 > AUTOCORRECT_MAX_SCORE_SHORT(95)
+        );
+
+        // 5. close_freq_candidates finds close 1-typo standard words from embedded frequency table
+        let embedded = FrequencyTable::embedded_default();
+        let close = embedded.close_freq_candidates("програма");
+        assert!(
+            close.iter().any(|w| w == "программа"),
+            "expected 'программа' in close_freq_candidates: {close:?}"
+        );
+
+        // 6. Syllable omission vs double consonant swap:
+        //    "модифировать" -> "модифицировать" (105 + 15 = 120) must beat "мотивировать" (70 + 70 = 140)
+        //    and NEVER blindly auto-correct to "мотивировать"!
+        assert_eq!(
+            weighted_edit_distance("модифировать", "мотивировать"),
+            2 * COST_CONSONANT_PHONETIC
+        );
+        assert_eq!(
+            weighted_edit_distance("модифировать", "модифицировать"),
+            COST_INNER_SYLLABLE_INSERT
+        );
+        let mod_raw: Vec<String> = [
+            "модифицировать",
+            "мотивировать",
+            "моделировать",
+            "медитировать",
+            "модулировать",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        match decide("модифировать", &mod_raw, &empty, &empty) {
+            CheckDecision::Ambiguous(list) => {
+                assert_eq!(list[0], "модифицировать", "list={list:?}");
+                assert!(list.iter().any(|w| w == "мотивировать"), "list={list:?}");
+                assert_eq!(list.len(), 5, "expected up to 5 candidates: {list:?}");
+            }
+            CheckDecision::AutoCorrect(w) => assert_eq!(w, "модифицировать"),
+            other => panic!("unexpected decision for 'модифировать': {other:?}"),
+        }
+        // Even if "модифицировать" were absent, two consonant swaps must stay Ambiguous, never AutoCorrect!
+        let mod_only_motiv: Vec<String> = ["мотивировать", "моделировать"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            decide("модифировать", &mod_only_motiv, &empty, &empty),
+            CheckDecision::Ambiguous(vec!["мотивировать".into(), "моделировать".into()])
+        );
+    }
+
+    #[test]
+    fn spellcheck_config_engine_defaults_and_validates() {
+        let parsed: SpellcheckConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert_eq!(parsed.engine, SPELLCHECK_ENGINE_WINDOWS);
+
+        let mut cfg = AppConfig::default();
+        for valid_engine in [
+            SPELLCHECK_ENGINE_WINDOWS,
+            SPELLCHECK_ENGINE_HUNSPELL,
+            SPELLCHECK_ENGINE_SYMSPELL,
+            SPELLCHECK_ENGINE_HYBRID,
+        ] {
+            cfg.spellcheck.engine = valid_engine.into();
+            assert!(
+                validate(&cfg).is_ok(),
+                "expected valid engine {valid_engine:?}"
+            );
+        }
+
+        cfg.spellcheck.engine = "unknown_engine".into();
+        assert!(validate(&cfg).is_err());
     }
 }

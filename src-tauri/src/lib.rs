@@ -19,6 +19,7 @@ mod text_suggestions;
 #[cfg(target_os = "windows")]
 mod suggestions_windows;
 pub mod spellcheck;
+pub mod spellcheck_engines;
 #[cfg(target_os = "windows")]
 pub mod spellcheck_windows;
 
@@ -1020,20 +1021,7 @@ async fn snipcast_ocr_region(
     let app2 = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let png = screenshot::crop_from_capture(&app2, &label, history_id.as_deref(), x, y, width, height)?;
-        match eng.as_str() {
-            "paddle" => {
-                #[cfg(target_os = "windows")]
-                {
-                    paddle::paddle::recognize(&png, &quality)
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    let _ = &quality;
-                    Err("PaddleOCR доступен только в Windows".to_string())
-                }
-            }
-            _ => ocr::recognize_system(&png, &lang),
-        }
+        screenshot::recognize_png(&png, &eng, &lang, &quality)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1606,6 +1594,10 @@ pub fn run() {
             ai::snipcast_ai_history,
             ai::snipcast_ai_image,
             ai::snipcast_ai_expand_origin,
+            ai::snipcast_ai_model_menu_open,
+            ai::snipcast_ai_model_menu_state,
+            ai::snipcast_ai_model_menu_select,
+            ai::snipcast_ai_model_menu_close,
             ai::snipcast_ai_send,
             ai::snipcast_ai_clear,
             ai::snipcast_ai_test,
@@ -1615,6 +1607,8 @@ pub fn run() {
             updater::snipcast_update_notice_info,
             updater::snipcast_skip_update,
             updater::snipcast_dismiss_update,
+            updater::snipcast_whats_new_info,
+            updater::snipcast_dismiss_whats_new,
         ]);
 
     builder
@@ -1634,6 +1628,12 @@ pub fn run() {
             if label == updater::NOTICE_LABEL {
                 if let tauri::WindowEvent::CloseRequested{api,..}=event {
                     api.prevent_close();let _=updater::dismiss_notice(window.app_handle(),None);
+                }
+                return;
+            }
+            if label == updater::WHATS_NEW_LABEL {
+                if let tauri::WindowEvent::CloseRequested{api,..}=event {
+                    api.prevent_close();let _=updater::dismiss_whats_new(window.app_handle());
                 }
                 return;
             }
@@ -1696,10 +1696,22 @@ pub fn run() {
                 return;
             }
 
+            if window.label() == ai::AI_MENU_LABEL {
+                if let tauri::WindowEvent::Focused(false) = event {
+                    if ai::is_ai_menu_in_focus_grace(window.app_handle()) {
+                        let _ = window.set_focus();
+                    } else {
+                        ai::hide_ai_menu(window.app_handle(), false);
+                    }
+                }
+                return;
+            }
+
             if window.label() == ai::AI_WINDOW_LABEL {
-                // Чат закрыли — диалог стирается целиком: следующий запуск
-                // «ИИ Агент» начинается с чистого листа.
+                // Чат закрыли — закрываем и меню моделей, диалог стирается целиком:
+                // следующий запуск «ИИ Агент» начинается с чистого листа.
                 if let tauri::WindowEvent::Destroyed = event {
+                    ai::close_ai_menu(window.app_handle());
                     window.app_handle().state::<ai::AiAgentState>().reset();
                 }
                 return;

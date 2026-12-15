@@ -32,6 +32,7 @@ const TEST_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="
 "#;
 
 fn main() {
+    embed_release_metadata();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         build_video();
     }
@@ -48,6 +49,60 @@ fn main() {
         "cargo:rustc-link-arg-tests=/MANIFESTINPUT:{}",
         manifest_path.display()
     );
+}
+
+fn embed_release_metadata() {
+    use std::path::PathBuf;
+    use std::time::SystemTime;
+
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    let release_md = PathBuf::from("..").join("docs").join(format!("release-{version}.md"));
+
+    println!("cargo:rerun-if-changed={}", release_md.display());
+
+    let raw = std::fs::read_to_string(&release_md).unwrap_or_default();
+    std::fs::write(out_dir.join("release_notes.txt"), &raw).expect("write embedded release notes");
+
+    let explicit_date = raw.lines().take(10).find_map(|line| {
+        let trimmed = line.trim();
+        for prefix in ["Дата релиза:", "Дата:"] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let val = rest.trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+        None
+    });
+
+    let release_date = explicit_date.unwrap_or_else(|| {
+        let ts = std::fs::metadata(&release_md)
+            .and_then(|m| m.modified())
+            .unwrap_or_else(|_| SystemTime::now());
+        format_utc_ymd(ts)
+    });
+    println!("cargo:rustc-env=SNIPCAST_RELEASE_DATE={release_date}");
+}
+
+/// Перевод SystemTime в `YYYY-MM-DD` (алгоритм Howard Hinnant `civil_from_days`).
+fn format_utc_ymd(time: std::time::SystemTime) -> String {
+    let secs = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 fn build_video() {

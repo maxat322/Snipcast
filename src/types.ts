@@ -75,6 +75,7 @@ export type AppConfig = {
   apiPort: number;
   aiApiKey: string;
   aiModel: string;
+  aiFallbackModels?: string[];
 };
 
 export type TextSuggestionsConfig = {
@@ -103,8 +104,11 @@ export const DEFAULT_TEXT_SUGGESTIONS: TextSuggestionsConfig = {
   toggleHotkey: "F9", excludedApps: [],
 };
 
+export type SpellcheckEngine = "windows" | "hunspell" | "symspell" | "hybrid";
+
 export interface SpellcheckConfig {
   enabled: boolean;
+  engine?: SpellcheckEngine;
   triggerSpace: boolean;
   triggerPunctuation: boolean;
   triggerEnter: boolean;
@@ -114,6 +118,7 @@ export interface SpellcheckConfig {
 }
 export const DEFAULT_SPELLCHECK: SpellcheckConfig = {
   enabled: true,
+  engine: "windows",
   triggerSpace: true,
   triggerPunctuation: true,
   triggerEnter: false,
@@ -143,6 +148,12 @@ export type UpdateInfo = {
   latestVersion: string;
   notes: string;
   size: number;
+};
+
+export type WhatsNewInfo = {
+  version: string;
+  releaseDate: string;
+  notes: string;
 };
 
 export type PathsDto = {
