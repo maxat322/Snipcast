@@ -121,7 +121,7 @@ with sync_playwright() as p:
             drag(page,(x+w*.2,y+h*.25),(x+w*.65,y+h*.55))
             page.keyboard.press('Control+z');page.keyboard.press('Control+Shift+z')
             page.get_by_title('Добавить текст (5)',exact=True).click()
-            page.mouse.click(x+w*.3,y+h*.7)
+            page.mouse.click(x+w*.08,y+h*.7)
             page.locator('.capture__text-edit').fill('Закреп QA')
             # Copy commits live text and keeps the editor and pin open.
             page.get_by_title('Копировать в буфер обмена',exact=True).click()
@@ -171,7 +171,7 @@ with sync_playwright() as p:
     q=quick.bounding_box();page.mouse.move(q['x']+q['width']/2,q['y']+q['height']/2);page.mouse.up()
     page.wait_for_function('qa.files.length===1');assert page.evaluate('qa.files[0].path')=='C:/qa/quick.png'
     assert page.locator('.capture__toolbar').count()==1 and page.evaluate('qa.closed')==0
-    page.get_by_title('Добавить текст (5)',exact=True).click();page.mouse.click(450,300)
+    page.get_by_title('Добавить текст (5)',exact=True).click();page.mouse.click(80,200)
     editor=page.locator('.capture__text-edit');editor.fill('Текст');page.keyboard.press('c')
     assert editor.input_value()=='Текстc' and page.evaluate('qa.copied.length')==0
     page.keyboard.press('Enter');expect(editor).to_be_visible();assert page.evaluate('qa.files.length')==1

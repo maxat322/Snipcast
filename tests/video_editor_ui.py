@@ -1,5 +1,5 @@
 """Focused video UI checks; no screen recording, native encoder or export files."""
-import base64,json,os
+import base64,json,os,re
 from pathlib import Path
 from playwright.sync_api import sync_playwright,expect
 ROOT=Path(__file__).resolve().parents[1];OUT=ROOT/'.qa-work'/'video-editor-ui';OUT.mkdir(parents=True,exist_ok=True)
@@ -35,7 +35,20 @@ with sync_playwright() as p:
   page.get_by_role('menuitem').hover();page.wait_for_timeout(200);expect(page.locator('.video-quick')).to_be_visible()
   assert not page.evaluate('qa.calls.some(c=>c.command==="snipcast_video_export")')
   page.mouse.move(0,0);page.wait_for_timeout(200);expect(page.locator('.video-quick')).to_have_count(0)
-  save.click();page.wait_for_timeout(100);assert page.evaluate('qa.calls.filter(c=>c.command==="plugin:dialog|save").length')==1
+  def check_save_default_name(ext, expected_count):
+    before=page.evaluate('Math.floor(Date.now()/1000)*1000')
+    save.click();page.wait_for_function('n=>qa.calls.filter(c=>c.command==="plugin:dialog|save").length===n',arg=expected_count)
+    after=page.evaluate('Math.ceil(Date.now()/1000)*1000')
+    default_path=page.evaluate('qa.calls.filter(c=>c.command==="plugin:dialog|save").at(-1).args.options.defaultPath')
+    match=re.fullmatch(rf'Запись (\d{{4}})-(\d{{2}})-(\d{{2}}) (\d{{2}})-(\d{{2}})-(\d{{2}})\.{ext}',default_path)
+    assert match,default_path
+    parts=[int(v) for v in match.groups()]
+    stamp=page.evaluate('([y,m,d,hh,mm,ss])=>new Date(y,m-1,d,hh,mm,ss).getTime()',parts)
+    assert before-1000<=stamp<=after+1000,(default_path,stamp,before,after)
+  check_save_default_name('mp4',1)
+  page.locator('.video-format button').nth(1).click()
+  check_save_default_name('gif',2)
+  page.locator('.video-format button').nth(0).click()
   page.get_by_role('button',name='Обрезать кадр',exact=True).click();expect(save).to_be_disabled();expect(page.get_by_role('button',name='Скопировать ссылку на файл',exact=True)).to_be_disabled();save.hover(force=True);page.wait_for_timeout(300);expect(page.locator('.video-quick')).to_have_count(0)
   page.get_by_role('button',name='Отменить обрезку',exact=True).click()
   # The changed pointer handlers are checked directly on a small video fixture.
@@ -59,5 +72,5 @@ with sync_playwright() as p:
   expect(page.locator('.video-message')).to_have_count(0)
   assert not errors,errors
   browser.close()
-result={'bestQualitySelectionAndExport':True,'qualityKeyboardNavigation':True,'qualitySurvivesFormatSwitch':True,'sizeEstimateUpdates':True,'hoverDelay':True,'menuTransition':True,'noExportOnHover':True,'leaveCloses':True,'normalClick':True,'disabledButton':True,'trimPointerAndCursor':True,'oneClickOneExport':True,'copyFileLink':True}
+result={'bestQualitySelectionAndExport':True,'qualityKeyboardNavigation':True,'qualitySurvivesFormatSwitch':True,'sizeEstimateUpdates':True,'hoverDelay':True,'menuTransition':True,'noExportOnHover':True,'leaveCloses':True,'normalClick':True,'saveDefaultPathIncludesLocalTime':True,'disabledButton':True,'trimPointerAndCursor':True,'oneClickOneExport':True,'copyFileLink':True}
 (OUT/'results.json').write_text(json.dumps(result,indent=2),encoding='utf-8');print(json.dumps(result))

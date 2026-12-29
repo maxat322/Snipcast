@@ -55,6 +55,7 @@ static VISIBLE: AtomicBool = AtomicBool::new(false);
 static POPUP_MODE: AtomicU8 = AtomicU8::new(POPUP_NONE);
 static SPELL_UNDO_ARMED: AtomicBool = AtomicBool::new(false);
 static SPELL_PUNCT_SPACE_ARMED: AtomicBool = AtomicBool::new(false);
+static SPELL_ENTER_ARMED: AtomicBool = AtomicBool::new(false);
 static FORM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static REPLACING: AtomicBool = AtomicBool::new(false);
 static RESTORING: AtomicBool = AtomicBool::new(false);
@@ -114,6 +115,7 @@ pub fn send(app: &tauri::AppHandle, cmd: Command) {
             READY.store(false, SeqCst);
             SPELL_UNDO_ARMED.store(false, SeqCst);
             SPELL_PUNCT_SPACE_ARMED.store(false, SeqCst);
+            SPELL_ENTER_ARMED.store(false, SeqCst);
         }
     }
 }
@@ -123,6 +125,7 @@ fn enqueue(cmd: Command) {
         READY.store(false, SeqCst);
         SPELL_UNDO_ARMED.store(false, SeqCst);
         SPELL_PUNCT_SPACE_ARMED.store(false, SeqCst);
+        SPELL_ENTER_ARMED.store(false, SeqCst);
     }
 }
 fn focus() -> (usize, usize, u32) {
@@ -172,6 +175,7 @@ fn consume_hook_key(
     visible: bool,
     popup_mode: u8,
     spell_undo_armed: bool,
+    spell_enter_armed: bool,
 ) -> bool {
     if up || modifier || should_ignore_hook_key(vk) {
         return false;
@@ -184,7 +188,8 @@ fn consume_hook_key(
         POPUP_SPELL_AMBIGUOUS => {
             visible
                 && ready
-                && ((mods == 0 && matches!(vk, 13 | 27 | 0x26 | 0x28))
+                && ((mods == 0
+                    && (matches!(vk, 27 | 0x26 | 0x28) || (vk == 13 && spell_enter_armed)))
                     || (mods == 4 && matches!(vk, 0x31..=0x35 | 0x44)))
         }
         POPUP_SPELL_CORRECTED => {
@@ -193,7 +198,7 @@ fn consume_hook_key(
                     || (ready && ((mods == 4 && vk == 0x44) || (mods == 0 && vk == 27))))
         }
         POPUP_SPELL_LEARN => {
-            visible && ready && ((mods == 4 && vk == 0x44) || (mods == 0 && matches!(vk, 13 | 27)))
+            visible && ready && ((mods == 4 && vk == 0x44) || (mods == 0 && vk == 27))
         }
         _ => false,
     }
@@ -238,6 +243,7 @@ unsafe extern "system" fn keyboard(code: i32, message: usize, param: isize) -> i
         READY.store(false, SeqCst);
         SPELL_UNDO_ARMED.store(false, SeqCst);
         SPELL_PUNCT_SPACE_ARMED.store(false, SeqCst);
+        SPELL_ENTER_ARMED.store(false, SeqCst);
         enqueue(Command::Reset);
         return CallNextHookEx(std::ptr::null_mut(), code, message, param);
     }
@@ -245,6 +251,7 @@ unsafe extern "system" fn keyboard(code: i32, message: usize, param: isize) -> i
         READY.store(false, SeqCst);
         SPELL_UNDO_ARMED.store(false, SeqCst);
         SPELL_PUNCT_SPACE_ARMED.store(false, SeqCst);
+        SPELL_ENTER_ARMED.store(false, SeqCst);
         INPUT_SEQ.fetch_add(1, SeqCst);
         let recover = {
             #[cfg(feature = "inline-qa")]
@@ -295,6 +302,7 @@ unsafe extern "system" fn keyboard(code: i32, message: usize, param: isize) -> i
             VISIBLE.load(SeqCst),
             POPUP_MODE.load(SeqCst),
             SPELL_UNDO_ARMED.load(SeqCst),
+            SPELL_ENTER_ARMED.load(SeqCst),
         );
     let absorb_punct_space = should_absorb_hook_punct_space(
         vk,
@@ -311,6 +319,7 @@ unsafe extern "system" fn keyboard(code: i32, message: usize, param: isize) -> i
             if !up && !modifier {
                 SPELL_UNDO_ARMED.store(false, SeqCst);
                 SPELL_PUNCT_SPACE_ARMED.store(false, SeqCst);
+                SPELL_ENTER_ARMED.store(false, SeqCst);
             }
         }
         INPUT_SEQ.fetch_add(1, SeqCst) + 1
@@ -349,6 +358,7 @@ unsafe extern "system" fn mouse(code: i32, message: usize, param: isize) -> isiz
             READY.store(false, SeqCst);
             SPELL_UNDO_ARMED.store(false, SeqCst);
             SPELL_PUNCT_SPACE_ARMED.store(false, SeqCst);
+            SPELL_ENTER_ARMED.store(false, SeqCst);
             INPUT_SEQ.fetch_add(1, SeqCst);
             enqueue(Command::Reset);
         }
@@ -381,6 +391,7 @@ unsafe extern "system" fn window_event(
         READY.store(false, SeqCst);
         SPELL_UNDO_ARMED.store(false, SeqCst);
         SPELL_PUNCT_SPACE_ARMED.store(false, SeqCst);
+        SPELL_ENTER_ARMED.store(false, SeqCst);
         INPUT_SEQ.fetch_add(1, SeqCst);
         enqueue(Command::Reset);
     }
@@ -1349,7 +1360,7 @@ struct PendingSpell {
     original: String,
     delimiter: String,
     candidates: Vec<String>,
-    selected: usize,
+    selected: Option<usize>,
     hwnd: usize,
     focus: usize,
     seq: u64,
@@ -1359,6 +1370,7 @@ impl PendingSpell {
     fn try_absorb_trailing_space(&mut self, hwnd: usize, focus: usize, seq: u64) -> bool {
         if self.hwnd == hwnd
             && self.focus == focus
+            && self.selected.is_none()
             && is_bare_punctuation_delimiter(&self.delimiter)
         {
             self.delimiter.push(' ');
@@ -1368,6 +1380,28 @@ impl PendingSpell {
             false
         }
     }
+}
+
+fn next_ambiguous_selection(current: Option<usize>, rows: usize, down: bool) -> Option<usize> {
+    if rows == 0 {
+        return None;
+    }
+    Some(match current {
+        None => {
+            if down {
+                0
+            } else {
+                rows - 1
+            }
+        }
+        Some(cur) => {
+            if down {
+                (cur + 1) % rows
+            } else {
+                (cur + rows - 1) % rows
+            }
+        }
+    })
 }
 
 #[derive(Clone)]
@@ -2221,7 +2255,7 @@ impl Controller {
         let armed = self
             .pending_spell
             .as_ref()
-            .is_some_and(|p| is_bare_punctuation_delimiter(&p.delimiter))
+            .is_some_and(|p| p.selected.is_none() && is_bare_punctuation_delimiter(&p.delimiter))
             || self
                 .last_correction
                 .as_ref()
@@ -2243,6 +2277,7 @@ impl Controller {
     fn hide_spell_popup_keep_undo(&mut self) {
         self.hide_native_popup();
         READY.store(false, SeqCst);
+        SPELL_ENTER_ARMED.store(false, SeqCst);
         VISIBLE.store(false, SeqCst);
         POPUP_MODE.store(POPUP_NONE, SeqCst);
         self.popup_position = None;
@@ -2263,6 +2298,7 @@ impl Controller {
     fn hide(&mut self) {
         self.hide_native_popup();
         READY.store(false, SeqCst);
+        SPELL_ENTER_ARMED.store(false, SeqCst);
         VISIBLE.store(false, SeqCst);
         POPUP_MODE.store(POPUP_NONE, SeqCst);
         self.popup_position = None;
@@ -2513,6 +2549,7 @@ impl Controller {
         };
         *self.app.state::<Runtime>().view.lock().unwrap() = view.clone();
         READY.store(false, SeqCst);
+        SPELL_ENTER_ARMED.store(false, SeqCst);
         POPUP_MODE.store(mode_code, SeqCst);
         VISIBLE.store(true, SeqCst);
         TARGET_HWND.store(target.hwnd, SeqCst);
@@ -2738,7 +2775,7 @@ impl Controller {
                                 original: word,
                                 corrected: Some(fixed),
                                 candidates: vec![],
-                                selected: 0,
+                                selected: None,
                             },
                             POPUP_SPELL_CORRECTED,
                             Some(Duration::from_millis(3500)),
@@ -2780,7 +2817,7 @@ impl Controller {
                         original: word.clone(),
                         delimiter,
                         candidates: capped.clone(),
-                        selected: 0,
+                        selected: None,
                         hwnd,
                         focus: child,
                         seq,
@@ -2794,7 +2831,7 @@ impl Controller {
                             original: word,
                             corrected: None,
                             candidates: capped,
-                            selected: 0,
+                            selected: None,
                         },
                         POPUP_SPELL_AMBIGUOUS,
                         None,
@@ -2891,7 +2928,7 @@ impl Controller {
                     original: lc.original,
                     corrected: None,
                     candidates: vec![],
-                    selected: 0,
+                    selected: None,
                 },
                 POPUP_SPELL_LEARN,
                 None,
@@ -3311,11 +3348,8 @@ impl Controller {
                 match (vk, m) {
                     (0x26 | 0x28, 0) => {
                         let rows = pending.candidates.len() + 1;
-                        pending.selected = if vk == 0x28 {
-                            (pending.selected + 1) % rows
-                        } else {
-                            (pending.selected + rows - 1) % rows
-                        };
+                        pending.selected =
+                            next_ambiguous_selection(pending.selected, rows, vk == 0x28);
                         pending.seq = seq;
                         let target = pending.target.clone();
                         let view = SpellPopupView {
@@ -3336,10 +3370,14 @@ impl Controller {
                         self.sync_punct_space_arm();
                     }
                     (13, 0) => {
-                        if pending.selected < pending.candidates.len() {
-                            self.choose_spell_candidate(pending.selected, seq, false);
+                        if let Some(selected) = pending.selected {
+                            if selected < pending.candidates.len() {
+                                self.choose_spell_candidate(selected, seq, false);
+                            } else {
+                                self.add_word_to_user_dict(&pending.original);
+                                self.hide();
+                            }
                         } else {
-                            self.add_word_to_user_dict(&pending.original);
                             self.hide();
                         }
                     }
@@ -3381,10 +3419,8 @@ impl Controller {
                 }
             } else if let Some((word, _, _)) = self.learn_word.clone() {
                 match (vk, m) {
-                    (0x44, 4) | (13, 0) => {
-                        if m == 4 {
-                            suppress_alt_menu();
-                        }
+                    (0x44, 4) => {
+                        suppress_alt_menu();
                         self.learn_word = None;
                         self.add_word_to_user_dict(&word);
                         self.hide();
@@ -3439,6 +3475,7 @@ impl Controller {
                         && VISIBLE.load(SeqCst)
                         && INPUT_SEQ.load(SeqCst) == seq
                     {
+                        SPELL_ENTER_ARMED.store(false, SeqCst);
                         READY.store(true, SeqCst);
                     }
                     return;
@@ -3962,6 +3999,12 @@ impl Controller {
                         {
                             let f = focus();
                             if f.0 == TARGET_HWND.load(SeqCst) && f.1 == TARGET_FOCUS.load(SeqCst) {
+                                let enter_armed = POPUP_MODE.load(SeqCst) == POPUP_SPELL_AMBIGUOUS
+                                    && self
+                                        .pending_spell
+                                        .as_ref()
+                                        .is_some_and(|p| p.selected.is_some());
+                                SPELL_ENTER_ARMED.store(enter_armed, SeqCst);
                                 READY.store(true, SeqCst);
                             }
                         }
@@ -5461,17 +5504,16 @@ mod tests {
     #[test]
     fn hook_key_consumption_respects_popup_modes_and_undo_arm() {
         // Standalone first-backspace undo works even with no popup visible/ready.
-        assert!(consume_hook_key(0x08, false, false, 0, false, false, POPUP_NONE, true));
-        assert!(!consume_hook_key(0x08, false, false, 1, false, false, POPUP_NONE, true));
-        assert!(!consume_hook_key(0x08, true, false, 0, false, false, POPUP_NONE, true));
-        assert!(!consume_hook_key(0x41, false, false, 0, false, false, POPUP_NONE, true));
-        assert!(!consume_hook_key(0x08, false, false, 0, false, false, POPUP_NONE, false));
+        assert!(consume_hook_key(0x08, false, false, 0, false, false, POPUP_NONE, true, false));
+        assert!(!consume_hook_key(0x08, false, false, 1, false, false, POPUP_NONE, true, false));
+        assert!(!consume_hook_key(0x08, true, false, 0, false, false, POPUP_NONE, true, false));
+        assert!(!consume_hook_key(0x41, false, false, 0, false, false, POPUP_NONE, true, false));
+        assert!(!consume_hook_key(0x08, false, false, 0, false, false, POPUP_NONE, false, false));
 
-        // Ambiguous popup requires ready + visible; consumes arrows, Enter, Esc, Alt+1..5, Alt+D only.
+        // Ambiguous popup requires ready + visible; consumes arrows, Esc, Alt+1..5, Alt+D without Enter armed.
         for (vk, mods) in [
             (0x26, 0),
             (0x28, 0),
-            (13, 0),
             (27, 0),
             (0x31, 4),
             (0x32, 4),
@@ -5481,14 +5523,18 @@ mod tests {
             (0x44, 4),
         ] {
             assert!(
-                consume_hook_key(vk, false, false, mods, true, true, POPUP_SPELL_AMBIGUOUS, false),
+                consume_hook_key(vk, false, false, mods, true, true, POPUP_SPELL_AMBIGUOUS, false, false),
                 "expected consume for vk={vk:#x} mods={mods}"
             );
             assert!(
-                !consume_hook_key(vk, false, false, mods, false, true, POPUP_SPELL_AMBIGUOUS, false),
+                !consume_hook_key(vk, false, false, mods, false, true, POPUP_SPELL_AMBIGUOUS, false, false),
                 "must not consume before ready for vk={vk:#x}"
             );
         }
+        // Ambiguous popup does NOT consume Enter until explicitly armed via arrow navigation.
+        assert!(!consume_hook_key(13, false, false, 0, true, true, POPUP_SPELL_AMBIGUOUS, false, false));
+        assert!(consume_hook_key(13, false, false, 0, true, true, POPUP_SPELL_AMBIGUOUS, false, true));
+        assert!(!consume_hook_key(13, false, false, 0, false, true, POPUP_SPELL_AMBIGUOUS, false, true));
         // Regular typing keys (letters, bare digits, Space, Backspace, Ctrl+D, Alt+6) must pass through!
         for (vk, mods) in [
             (0x41, 0),
@@ -5500,29 +5546,46 @@ mod tests {
             (0x36, 4),
         ] {
             assert!(
-                !consume_hook_key(vk, false, false, mods, true, true, POPUP_SPELL_AMBIGUOUS, false),
+                !consume_hook_key(vk, false, false, mods, true, true, POPUP_SPELL_AMBIGUOUS, false, true),
                 "must pass through vk={vk:#x} mods={mods}"
             );
         }
 
         // Corrected popup: bare Backspace immediately; Alt+D and Esc when ready; letters/Enter/Space pass through.
-        assert!(consume_hook_key(0x08, false, false, 0, false, true, POPUP_SPELL_CORRECTED, true));
-        assert!(consume_hook_key(0x44, false, false, 4, true, true, POPUP_SPELL_CORRECTED, true));
-        assert!(consume_hook_key(27, false, false, 0, true, true, POPUP_SPELL_CORRECTED, true));
-        assert!(!consume_hook_key(13, false, false, 0, true, true, POPUP_SPELL_CORRECTED, true));
-        assert!(!consume_hook_key(0x20, false, false, 0, true, true, POPUP_SPELL_CORRECTED, true));
-        assert!(!consume_hook_key(0x41, false, false, 0, true, true, POPUP_SPELL_CORRECTED, true));
+        assert!(consume_hook_key(0x08, false, false, 0, false, true, POPUP_SPELL_CORRECTED, true, false));
+        assert!(consume_hook_key(0x44, false, false, 4, true, true, POPUP_SPELL_CORRECTED, true, false));
+        assert!(consume_hook_key(27, false, false, 0, true, true, POPUP_SPELL_CORRECTED, true, false));
+        assert!(!consume_hook_key(13, false, false, 0, true, true, POPUP_SPELL_CORRECTED, true, true));
+        assert!(!consume_hook_key(0x20, false, false, 0, true, true, POPUP_SPELL_CORRECTED, true, false));
+        assert!(!consume_hook_key(0x41, false, false, 0, true, true, POPUP_SPELL_CORRECTED, true, false));
 
-        // Learn popup: Alt+D, bare Enter, bare Esc when ready; everything else passes through.
-        assert!(consume_hook_key(0x44, false, false, 4, true, true, POPUP_SPELL_LEARN, false));
-        assert!(consume_hook_key(13, false, false, 0, true, true, POPUP_SPELL_LEARN, false));
-        assert!(consume_hook_key(27, false, false, 0, true, true, POPUP_SPELL_LEARN, false));
-        assert!(!consume_hook_key(0x08, false, false, 0, true, true, POPUP_SPELL_LEARN, false));
-        assert!(!consume_hook_key(0x41, false, false, 0, true, true, POPUP_SPELL_LEARN, false));
+        // Learn popup: Alt+D and bare Esc when ready; Enter and everything else pass through.
+        assert!(consume_hook_key(0x44, false, false, 4, true, true, POPUP_SPELL_LEARN, false, false));
+        assert!(!consume_hook_key(13, false, false, 0, true, true, POPUP_SPELL_LEARN, false, false));
+        assert!(!consume_hook_key(13, false, false, 0, true, true, POPUP_SPELL_LEARN, false, true));
+        assert!(consume_hook_key(27, false, false, 0, true, true, POPUP_SPELL_LEARN, false, false));
+        assert!(!consume_hook_key(0x08, false, false, 0, true, true, POPUP_SPELL_LEARN, false, false));
+        assert!(!consume_hook_key(0x41, false, false, 0, true, true, POPUP_SPELL_LEARN, false, false));
 
         // Suggestions popup preserves first-Enter behavior while visible.
-        assert!(consume_hook_key(13, false, false, 0, false, true, POPUP_SUGGESTIONS, false));
-        assert!(!consume_hook_key(0x44, false, false, 4, true, true, POPUP_SUGGESTIONS, false));
+        assert!(consume_hook_key(13, false, false, 0, false, true, POPUP_SUGGESTIONS, false, false));
+        assert!(!consume_hook_key(0x44, false, false, 4, true, true, POPUP_SUGGESTIONS, false, false));
+    }
+    #[test]
+    fn ambiguous_selection_starts_unselected_and_wraps_on_arrows() {
+        assert_eq!(next_ambiguous_selection(None, 0, true), None);
+        assert_eq!(next_ambiguous_selection(None, 0, false), None);
+        assert_eq!(next_ambiguous_selection(Some(0), 0, true), None);
+
+        // From unselected: Down -> 0, Up -> last row.
+        assert_eq!(next_ambiguous_selection(None, 3, true), Some(0));
+        assert_eq!(next_ambiguous_selection(None, 3, false), Some(2));
+
+        // Cyclic wrap-around once selected.
+        assert_eq!(next_ambiguous_selection(Some(0), 3, true), Some(1));
+        assert_eq!(next_ambiguous_selection(Some(2), 3, true), Some(0));
+        assert_eq!(next_ambiguous_selection(Some(0), 3, false), Some(2));
+        assert_eq!(next_ambiguous_selection(Some(2), 3, false), Some(1));
     }
     #[test]
     fn spell_replace_plan_uses_native_layout_vks_and_safe_fallback() {
@@ -5822,7 +5885,7 @@ mod tests {
             original: "кют".into(),
             corrected: None,
             candidates: vec!["кот".into(), "кит".into()],
-            selected: 0,
+            selected: None,
         };
         assert_eq!(spell_popup_height_css(&amb), 168);
         assert_eq!(
@@ -5932,7 +5995,7 @@ mod tests {
             original: "потреты".into(),
             delimiter: ",".into(),
             candidates: vec!["портреты".into()],
-            selected: 0,
+            selected: None,
             hwnd: 100,
             focus: 200,
             seq: 10,
@@ -5946,6 +6009,15 @@ mod tests {
         // Second space must not be absorbed (triggers dismiss in worker).
         assert!(!pending.try_absorb_trailing_space(100, 200, 12));
         assert_eq!(pending.delimiter, ", ");
+
+        // Once the user selects a row via arrows, trailing space is not absorbed.
+        let mut selected_pending = PendingSpell {
+            delimiter: ",".into(),
+            selected: Some(0),
+            ..pending.clone()
+        };
+        assert!(!selected_pending.try_absorb_trailing_space(100, 200, 11));
+        assert_eq!(selected_pending.delimiter, ",");
 
         // Space-triggered PendingSpell never absorbs another space.
         let mut space_pending = PendingSpell {
@@ -6010,8 +6082,8 @@ mod tests {
             POPUP_SPELL_LEARN,
         ] {
             for m in [0, 1, 2, 4, 8] {
-                assert!(!consume_hook_key(vk, false, false, m, true, true, mode, true));
-                assert!(!consume_hook_key(vk, true, false, m, true, true, mode, true));
+                assert!(!consume_hook_key(vk, false, false, m, true, true, mode, true, true));
+                assert!(!consume_hook_key(vk, true, false, m, true, true, mode, true, true));
             }
         }
 
@@ -6024,6 +6096,7 @@ mod tests {
         let prev_mode = POPUP_MODE.swap(POPUP_SPELL_AMBIGUOUS, SeqCst);
         let prev_undo = SPELL_UNDO_ARMED.swap(true, SeqCst);
         let prev_punct = SPELL_PUNCT_SPACE_ARMED.swap(true, SeqCst);
+        let prev_enter = SPELL_ENTER_ARMED.swap(true, SeqCst);
         let prev_seq = INPUT_SEQ.load(SeqCst);
 
         unsafe {
@@ -6047,6 +6120,7 @@ mod tests {
                 assert_eq!(POPUP_MODE.load(SeqCst), POPUP_SPELL_AMBIGUOUS);
                 assert!(SPELL_UNDO_ARMED.load(SeqCst));
                 assert!(SPELL_PUNCT_SPACE_ARMED.load(SeqCst));
+                assert!(SPELL_ENTER_ARMED.load(SeqCst));
                 assert_eq!(INPUT_SEQ.load(SeqCst), prev_seq);
             }
         }
@@ -6057,6 +6131,7 @@ mod tests {
         POPUP_MODE.store(prev_mode, SeqCst);
         SPELL_UNDO_ARMED.store(prev_undo, SeqCst);
         SPELL_PUNCT_SPACE_ARMED.store(prev_punct, SeqCst);
+        SPELL_ENTER_ARMED.store(prev_enter, SeqCst);
     }
     #[test]
     fn cross_thread_popup_show_hide_async_never_blocks_owner_thread() {

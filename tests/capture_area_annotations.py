@@ -113,10 +113,10 @@ with sync_playwright() as p:
         assert not errors,errors;page.close()
         results.append(dict(scale=scale,theme=theme,cursorGuides=True,clearUndoText=True,editableHistoryAllKinds=True,physicalRoundTrip=True))
 
-    for width,height,start,end,side in ((1280,900,(100,20),(1100,250),'below'),(1280,900,(100,500),(1100,800),'above'),(680,900,(60,350),(620,650),'above'),(680,900,(10,10),(670,890),'below')):
+    for width,height,start,end,side in ((1280,900,(100,20),(1100,250),'below'),(1280,900,(100,500),(1100,800),'above'),(680,900,(60,360),(620,650),'above'),(680,900,(10,10),(670,890),'above')):
         page,_,errors=fixture(browser,viewport=dict(width=width,height=height));drag(page,start,end)
         for tool in ('arrow','rect','text'):
-            page.locator(f'[data-tool-anchor={tool}]').click();assert_panels(page,side,start[1] if side=='above' else end[1] if end[1]<850 else None)
+            page.locator(f'[data-tool-anchor={tool}]').click();assert_panels(page,side,None if end[1]>850 else start[1] if side=='above' else end[1])
         page.screenshot(path=str(OUT/f'panels-{width}-{start[1]}.png'));assert not errors,errors;page.close()
     for theme in ('dark','light'):
         page,_,errors=fixture(browser,theme=theme);drag(page,(100,100),(1150,620))
@@ -156,12 +156,12 @@ with sync_playwright() as p:
         assert copy(page)['annotations'][0]['text']=='Русский! English'
         assert not errors,errors;page.close()
         results.append(dict(theme=theme,textSessionSurvivesSystemFocusChange=True,outsideClickStillCommits=True))
-    # Near-full-height selections force the panels over the image. A drawing
+    # Near-full-screen selections force the panels over the image. A drawing
     # must pass through either panel without clicking its controls or jumping.
     for theme in ('dark','light'):
       for tool in ('arrow','line','rect','freehand','text'):
         page,_,errors=fixture(browser,theme=theme)
-        drag(page,(400,20),(845,880));page.locator(f'[data-tool-anchor={tool}]').click()
+        drag(page,(20,20),(1260,880));page.locator(f'[data-tool-anchor={tool}]').click()
         main=page.locator('.capture__toolbar');opts=page.locator('.capture__opts')
         page.wait_for_timeout(100)
         boxes=[panel.bounding_box() for panel in (main,opts)]
@@ -187,7 +187,7 @@ with sync_playwright() as p:
         else:assert shape['text']=='Поверх панели'
         assert not errors,errors;page.close()
       for finish in ('escape','pointercancel','blur'):
-        page,_,errors=fixture(browser,theme=theme);drag(page,(400,20),(845,880))
+        page,_,errors=fixture(browser,theme=theme);drag(page,(20,20),(1260,880))
         page.locator('[data-tool-anchor=arrow]').click();main=page.locator('.capture__toolbar');r=main.bounding_box()
         page.mouse.move(650,200);page.mouse.down();page.mouse.move(r['x']+r['width']/2,r['y']+r['height']/2)
         expect(main).to_be_hidden()

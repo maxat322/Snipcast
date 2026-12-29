@@ -62,6 +62,17 @@ fn mask(mods: Modifiers) -> u32 {
         | u32::from(mods.contains(Modifiers::ALT)) * 4
         | u32::from(mods.contains(Modifiers::SUPER)) * 8
 }
+fn screenshot_rules(cfg: &AppConfig) -> [u32; 512] {
+    let mut result = [0; 512];
+    for value in [&cfg.screenshot_hotkey, &cfg.screenshot_hotkey_secondary] {
+        if let Ok(shortcut) = Shortcut::from_str(value.trim()) {
+            if let Some(key) = key(shortcut.key) {
+                result[key] |= 1 << mask(shortcut.mods);
+            }
+        }
+    }
+    result
+}
 fn rules(cfg: &AppConfig) -> [u32; 512] {
     let mut result = [0; 512];
     let mut add = |value: &str, with_alt: bool| {
@@ -115,6 +126,12 @@ fn rules(cfg: &AppConfig) -> [u32; 512] {
     ] {
         add(value, true);
     }
+    // Never intercept the user's screenshot hotkeys so repeating them during
+    // capture editing reaches the global shortcut handler.
+    let screenshot = screenshot_rules(cfg);
+    for (slot, mask) in result.iter_mut().zip(screenshot.iter()) {
+        *slot &= !*mask;
+    }
     result
 }
 
@@ -150,6 +167,7 @@ mod win {
     static RECORDING: [AtomicBool; 64] = [const { AtomicBool::new(false) }; 64];
     static TEXT: [AtomicBool; 64] = [const { AtomicBool::new(false) }; 64];
     static RULES: [AtomicU32; 512] = [const { AtomicU32::new(0) }; 512];
+    static SCREENSHOT_RULES: [AtomicU32; 512] = [const { AtomicU32::new(0) }; 512];
     static PRESSED: [AtomicUsize; 512] = [const { AtomicUsize::new(0) }; 512];
     unsafe fn next(code: i32, message: usize, pointer: isize) -> isize {
         CallNextHookEx(std::ptr::null_mut(), code, message, pointer)
@@ -323,8 +341,12 @@ mod win {
                 next(code, message, pointer)
             };
         }
+        if !recording && SCREENSHOT_RULES[index].load(Relaxed) & (1 << mods) != 0 {
+            return next(code, message, pointer);
+        }
         let editing = text_input
             && mods & 8 == 0
+            && event.vkCode != 0x2c
             && matches!(event.vkCode,0x30..=0x5a|0x60..=0x6f|0xba..=0xe2|8|9|13|0x20..=0x2e);
         if old == 0 && RULES[index].load(Relaxed) & (1 << mods) == 0 && !editing && !recording {
             return next(code, message, pointer);
@@ -567,6 +589,10 @@ mod win {
         for (index, value) in configured.into_iter().enumerate() {
             RULES[index].store(value, Relaxed);
         }
+        let screenshot = screenshot_rules(cfg);
+        for (index, value) in screenshot.into_iter().enumerate() {
+            SCREENSHOT_RULES[index].store(value, Relaxed);
+        }
         unsafe {
             let generation = GENERATION.fetch_add(1, Relaxed) + 1;
             let context = Box::into_raw(Box::new(Context {
@@ -736,5 +762,21 @@ mod tests {
         assert_ne!(r[key(Code::NumpadSubtract).unwrap()], 0);
         assert_eq!(r[key(Code::F10).unwrap()], 0);
         assert_eq!(r[key(Code::KeyJ).unwrap()], 0);
+    }
+    #[test]
+    fn screenshot_hotkeys_pass_through_capture_rules() {
+        let mut cfg = AppConfig::default();
+        cfg.screenshot_hotkey = "PrintScreen".into();
+        cfg.screenshot_hotkey_secondary = "Shift+Digit1".into();
+        let sr = screenshot_rules(&cfg);
+        let r = rules(&cfg);
+        let prt = key(Code::PrintScreen).unwrap();
+        let d1 = key(Code::Digit1).unwrap();
+        assert_ne!(sr[prt] & 1, 0);
+        assert_eq!(r[prt] & 1, 0);
+        assert_ne!(sr[d1] & (1 << 2), 0);
+        assert_eq!(r[d1] & (1 << 2), 0);
+        // Plain Digit1 (tool shortcut) still stays intercepted.
+        assert_ne!(r[d1] & 1, 0);
     }
 }

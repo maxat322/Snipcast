@@ -131,7 +131,7 @@ export interface SpellPopupView {
   original: string;
   corrected?: string;
   candidates: string[];
-  selected: number;
+  selected?: number | null;
 }
 
 /** Одно сообщение чата ИИ-агента (история хранится на бэкене). */

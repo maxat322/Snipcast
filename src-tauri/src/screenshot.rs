@@ -107,6 +107,10 @@ pub struct ScreenshotState {
     pub ready_overlays: Vec<String>,
     /// Сессия уже показана на экран (барьер сработал или сработал таймаут).
     pub session_shown: bool,
+    /// Открыта панель редактирования выделенной области с инструментами.
+    pub editing_toolbar_open: bool,
+    /// Идёт фоновый скрытый снимок экрана в буфер.
+    pub silent_capturing: bool,
 }
 
 #[derive(Serialize)]
@@ -432,12 +436,86 @@ impl Drop for CapturePreparation {
     }
 }
 
+fn should_silent_capture_on_repeat(
+    st: &ScreenshotState,
+    preset: &Option<PresetOverride>,
+) -> bool {
+    preset.is_none()
+        && !st.preparing
+        && !st.captures.is_empty()
+        && st.session_shown
+        && st.editing_toolbar_open
+        && !st.silent_capturing
+}
+
+fn capture_fullscreen_with_panels_to_clipboard(
+    vx: i32,
+    vy: i32,
+    vw: u32,
+    vh: u32,
+    mons: &[MonRect],
+) -> Result<(), String> {
+    let mut img = capture_image(vx, vy, vw, vh)?;
+    clear_monitor_gaps(&mut img, vx, vy, mons);
+    copy_image_to_clipboard(&img)
+}
+
+#[tauri::command]
+pub fn snipcast_capture_editing_state(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    open: bool,
+) {
+    if !window.label().starts_with(CAPTURE_PREFIX) {
+        return;
+    }
+    if let Ok(mut st) = app.state::<Mutex<ScreenshotState>>().lock() {
+        st.editing_toolbar_open = open && !st.captures.is_empty();
+    }
+}
+
 fn start_capture_inner(app: &AppHandle, preset: Option<PresetOverride>) -> Result<(), String> {
     {
         let state = app.state::<Mutex<ScreenshotState>>();
         let mut st = state.lock().map_err(|e| e.to_string())?;
-        if st.preparing || !st.captures.is_empty() {return Ok(());}
-        st.preparing=true;
+        if st.preparing {
+            return Ok(());
+        }
+        if !st.captures.is_empty() {
+            if should_silent_capture_on_repeat(&st, &preset) {
+                if let Some(c) = st.captures.first() {
+                    let (vx, vy, vw, vh) = (c.x, c.y, c.width, c.height);
+                    let mons: Vec<MonRect> = st
+                        .monitors
+                        .iter()
+                        .map(|m| MonRect {
+                            x: m.x,
+                            y: m.y,
+                            w: m.width,
+                            h: m.height,
+                            scale: m.scale,
+                        })
+                        .collect();
+                    st.silent_capturing = true;
+                    drop(st);
+                    let app_bg = app.clone();
+                    std::thread::spawn(move || {
+                        let result = capture_fullscreen_with_panels_to_clipboard(vx, vy, vw, vh, &mons);
+                        if let Ok(mut st) = app_bg.state::<Mutex<ScreenshotState>>().lock() {
+                            st.silent_capturing = false;
+                        }
+                        match result {
+                            Ok(()) => log_capture_line(&format!(
+                                "скрытый снимок экрана с панелями в буфер: {vw}x{vh}"
+                            )),
+                            Err(err) => log_capture_error("скрытый снимок экрана", &err),
+                        }
+                    });
+                }
+            }
+            return Ok(());
+        }
+        st.preparing = true;
     }
     let _preparation=CapturePreparation(app.clone());
 
@@ -474,6 +552,7 @@ fn start_capture_inner(app: &AppHandle, preset: Option<PresetOverride>) -> Resul
         // Новая сессия: ждём готовности всех оверлеев заново.
         st.ready_overlays.clear();
         st.session_shown = false;
+        st.editing_toolbar_open = false;
     }
 
     // Providers run independently of image capture and presentation. Never wait
@@ -653,6 +732,7 @@ pub fn close_capture(app: &AppHandle) {
     st.detection = crate::capture_detection::Snapshot::default();
     st.ready_overlays.clear();
     st.session_shown = false;
+    st.editing_toolbar_open = false;
     drop(st);
     crate::updater::show_pending(app);
 }
@@ -667,6 +747,7 @@ pub fn on_capture_window_destroyed(app: &AppHandle, label: &str) {
         let _ = std::fs::remove_file(&c.file);
     }
     st.active_preset = None;
+    st.editing_toolbar_open = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1922,5 +2003,38 @@ mod capture_tests {
     fn pin_ocr_requires_non_empty_text() {
         assert_eq!(require_ocr_text("  \n\t ".into()).unwrap_err(), "Текст не найден");
         assert_eq!(require_ocr_text("Привет 123".into()).unwrap(), "Привет 123");
+    }
+    #[test]
+    fn silent_capture_predicate_requires_open_editing_toolbar() {
+        let mut st = ScreenshotState::default();
+        assert!(!should_silent_capture_on_repeat(&st, &None));
+        st.captures.push(MonitorCapture {
+            label: "capture-0".into(),
+            file: PathBuf::new(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
+        });
+        // Not shown yet or toolbar closed
+        assert!(!should_silent_capture_on_repeat(&st, &None));
+        st.session_shown = true;
+        assert!(!should_silent_capture_on_repeat(&st, &None));
+        st.editing_toolbar_open = true;
+        assert!(should_silent_capture_on_repeat(&st, &None));
+        // Preset override, preparing, or in-flight silent capture must not trigger
+        let preset = Some(PresetOverride {
+            title: "P".into(),
+            dir: ".".into(),
+            file_template: "{n}".into(),
+            action: "save".into(),
+        });
+        assert!(!should_silent_capture_on_repeat(&st, &preset));
+        st.silent_capturing = true;
+        assert!(!should_silent_capture_on_repeat(&st, &None));
+        st.silent_capturing = false;
+        st.preparing = true;
+        assert!(!should_silent_capture_on_repeat(&st, &None));
     }
 }

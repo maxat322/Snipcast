@@ -297,6 +297,7 @@ fn snipcast_unified_palette_state() -> bool {
 }
 fn show_palette_window(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        commands::restore_window_height(app, &w);
         let _ = w.center();
         let _ = w.show();
         let _ = w.set_focus();
@@ -1499,7 +1500,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            commands::snipcast_commands_settings_target, commands::snipcast_commands_section, commands::snipcast_commands_ready, commands::snipcast_commands_catalog, commands::snipcast_commands_run, commands::snipcast_commands_refresh, commands::snipcast_commands_hide,
+            commands::snipcast_commands_settings_target, commands::snipcast_commands_section, commands::snipcast_commands_ready, commands::snipcast_commands_catalog, commands::snipcast_commands_run, commands::snipcast_commands_refresh, commands::snipcast_commands_hide, commands::snipcast_commands_window_mode,
             commands::snipcast_commands_hotkeys_pause, commands::snipcast_commands_hotkeys_resume, commands::snipcast_commands_translate, commands::snipcast_commands_text, commands::translate::snipcast_translation_history, commands::translate::snipcast_translation_remember,
             commands::history::snipcast_history_list, commands::history::snipcast_history_detail, commands::history::snipcast_history_latest_text, commands::history::snipcast_history_action, commands::history::snipcast_history_paste_many,
             commands::history::snipcast_video_link_prepare, commands::history::snipcast_video_link_publish,
@@ -1579,6 +1580,7 @@ pub fn run() {
             screenshot::snipcast_pin_end_annotation,
             screenshot::snipcast_pin_present,
             screenshot::snipcast_capture_move_cursor,
+            screenshot::snipcast_capture_editing_state,
             snipcast_clipboard_write_text,
             snipcast_ocr_region,
             snipcast_ocr_languages,

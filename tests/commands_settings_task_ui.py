@@ -5,12 +5,12 @@ root=Path(__file__).resolve().parents[1];out=root/'.qa-work/commands-settings-ta
 tree=ast.parse((root/'tests/commands_ui.py').read_text(encoding='utf8'));bridge=next(ast.literal_eval(n.value) for n in tree.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='BRIDGE' for t in n.targets))
 with sync_playwright() as p:
  browser=p.chromium.launch(headless=True,channel='msedge');page=browser.new_page(viewport={'width':1180,'height':700});errors=[];page.on('pageerror',lambda e:errors.append(str(e)));page.add_init_script('('+bridge+')()');page.goto(os.environ.get('SNIPCAST_COMMANDS_TEST_URL','http://127.0.0.1:1420')+'/?snipcast=settings');page.wait_for_load_state('networkidle');page.get_by_role('button',name='Команды',exact=True).click()
- panel=page.locator('.commands-settings');expect(panel.locator('.commands-settings__name strong')).to_have_text(['Приложения','Буфер обмена','Emoji','Переводчик','Калькулятор']);expect(panel.get_by_role('heading',name='Команды')).to_be_visible();expect(panel.locator('.commands-settings__heading')).to_have_count(0);expect(page.get_by_label('Поиск команд в настройках')).to_have_count(0);expect(page.locator('.commands-settings__nav')).to_have_count(0);expect(panel.get_by_placeholder('Псевдоним')).to_have_count(0);expect(page.get_by_label('Горячая клавиша: Палитра команд')).to_have_count(0)
+ panel=page.locator('.commands-settings');expect(panel.locator('.commands-settings__name strong')).to_have_text(['Приложения','Буфер обмена','Emoji','Переводчик','Калькулятор','Генератор пароля']);expect(panel.get_by_role('heading',name='Команды')).to_be_visible();expect(panel.locator('.commands-settings__heading')).to_have_count(0);expect(page.get_by_label('Поиск команд в настройках')).to_have_count(0);expect(page.locator('.commands-settings__nav')).to_have_count(0);expect(panel.get_by_placeholder('Псевдоним')).to_have_count(0);expect(page.get_by_label('Горячая клавиша: Палитра команд')).to_have_count(0)
  # Legacy config has no group switches: both are enabled in the UI.
  master=panel.get_by_role('switch',name='Включить команды',exact=True);apps=panel.get_by_role('switch',name='Включить приложения',exact=True)
  expect(master).to_have_attribute('aria-checked','true');expect(apps).to_have_attribute('aria-checked','true')
  expect(panel.locator('.commands-settings__name > span').first).to_have_text('💻')
- expect(panel.locator('.commands-settings__configure svg')).to_have_count(5)
+ expect(panel.locator('.commands-settings__configure svg')).to_have_count(6)
  empty=panel.get_by_label('Горячая клавиша: Калькулятор');expect(empty).to_have_attribute('placeholder','Назначить сочетание')
  original=page.evaluate('structuredClone(qa.config.commands.items)')
  for control in [apps,master,apps,master]:

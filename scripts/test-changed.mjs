@@ -129,12 +129,14 @@ for(const file of files){
     continue;
   }
   if(focus==="capture-toolbar"){
-    if(/^src\/capture\/|^src\/capture\.css$|^tests\/capture_toolbar_ui\.py$/.test(file)){
+    if(/^src\/capture\/|^src\/capture\.css$|^tests\/capture_toolbar(_placement)?_ui\.py$/.test(file)){
+      browser("Захват: панель не закрывает область, Tab","tests/capture_toolbar_placement_ui.py");
       browser("Захват: подсказки и один ряд цветов","tests/capture_toolbar_ui.py");
       if(native)add("Нативное окно: подсказки и цвета","python",["-B","tests/capture_0366_native.py","--toolbar-only"]);
     }
     continue;
   }
+  if(/^src\/capture\/|^src\/capture\.css$|^tests\/capture_toolbar_placement_ui\.py$/.test(file))browser("Захват: панель не закрывает область, Tab","tests/capture_toolbar_placement_ui.py");
   if(file==="tests/capture_toolbar_ui.py")browser("Захват: подсказки и один ряд цветов","tests/capture_toolbar_ui.py");
   if(/^src\/capture\/|^tests\/capture_cursor\.py$/.test(file))browser("Захват: системный курсор, экспорт и сброс сессии","tests/capture_cursor.py");
   if(file==="src-tauri/src/capture_cursor.rs")rust("screenshot::capture_cursor::tests");

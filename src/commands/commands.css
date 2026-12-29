@@ -36,7 +36,7 @@
 .commands select option{background:#1b1b1f;color:#e8e8ec;}
 html[data-app-theme='light'] .commands select option{background:#f2f2f6;color:#12121a;}
 .commands button{color:inherit;cursor:pointer;}
-.commands button:not(.palette__item):not(.palette__group-tab):not(.palette__back){background:transparent;border:0;padding:6px;}
+.commands button:not(.palette__item):not(.palette__group-tab):not(.palette__back):not(.commands__password-refresh):not(.commands__password-step){background:transparent;border:0;padding:6px;}
 .commands button:disabled{opacity:.45;cursor:default;}
 .commands__spacer{flex:1;}
 .palette__modal.commands__actions{position:absolute;right:12px;bottom:44px;width:320px;max-height:80%;overflow:auto;padding:8px;}
@@ -62,3 +62,204 @@ html[data-app-theme='light'] .commands select option{background:#f2f2f6;color:#1
 .commands .snip-select__menu{max-height:min(320px,calc(100vh - 100px));overflow-y:auto;}
 .commands__category-icon{display:inline-flex;justify-content:center;width:20px;margin-right:6px;}
 html[data-app-theme='light'] .commands .snip-select{--video-text:#12121a;--video-field:#f2f2f6;--video-border:#ccd3de;--video-panel:#f8f9fc;--video-active:#e3e7ff;}
+
+.commands__password{
+  flex:1;
+  min-width:0;
+  min-height:0;
+  padding:10px 12px;
+  display:flex;
+  flex-direction:column;
+  gap:10px;
+  outline:none;
+  overflow:auto;
+  -webkit-app-region:no-drag;
+}
+.commands__password-card{
+  flex:1;
+  display:flex;
+  align-items:center;
+  gap:12px;
+  min-height:58px;
+  padding:12px 14px 12px 18px;
+  border-radius:12px;
+  background:#23242c;
+  border:1px solid #323442;
+}
+.commands__password-value{
+  flex:1;
+  min-width:0;
+  font-family:ui-monospace,"Cascadia Mono","SF Mono",Consolas,monospace;
+  font-weight:600;
+  line-height:1.3;
+  overflow-wrap:anywhere;
+  word-break:break-all;
+  user-select:text;
+  -webkit-user-select:text;
+  color:#f4f4f8;
+}
+.commands__password-value.is-lg{font-size:32px;letter-spacing:0.06em;}
+.commands__password-value.is-md{font-size:24px;letter-spacing:0.04em;}
+.commands__password-value.is-sm{font-size:16px;letter-spacing:0.02em;}
+.commands__password-char--digit{color:#8fa6ff;}
+.commands__password-char--symbol{color:#f0a36a;}
+.commands button.commands__password-refresh{
+  flex-shrink:0;
+  width:38px;
+  height:38px;
+  padding:0;
+  border-radius:10px;
+  border:1px solid #3a3d4e;
+  background:#1b1c23;
+  color:#c8cad8;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  transition:background 120ms ease,border-color 120ms ease,color 120ms ease,transform 100ms ease-out;
+}
+.commands button.commands__password-refresh:hover{
+  background:#2d3042;
+  border-color:#5164f2;
+  color:#f4f4f8;
+}
+.commands button.commands__password-refresh:active{transform:scale(0.95);}
+.commands__password-refresh-icon{
+  display:inline-flex;
+  transition:transform 260ms cubic-bezier(0.22,1,0.36,1);
+}
+.commands__password-bar{
+  flex-shrink:0;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+  min-height:34px;
+  padding-inline:2px;
+}
+.commands__password-meta{
+  display:flex;
+  align-items:center;
+  gap:8px;
+  font-size:12px;
+  color:#9a9aa8;
+  white-space:nowrap;
+  min-width:0;
+}
+.commands__password-meter{
+  display:inline-flex;
+  gap:3px;
+  align-items:center;
+  flex-shrink:0;
+}
+.commands__password-meter span{
+  width:13px;
+  height:4px;
+  border-radius:999px;
+  background:#2f313d;
+  transition:background 160ms ease;
+}
+.commands__password-meter--weak span.is-filled{background:#f06565;}
+.commands__password-meter--fair span.is-filled{background:#f0a34a;}
+.commands__password-meter--strong span.is-filled{background:#52c788;}
+.commands__password-meter--very-strong span.is-filled{background:#38d9a9;}
+.commands__password-strength{color:#d8dae4;font-weight:500;}
+.commands__password-group{
+  display:flex;
+  align-items:center;
+  gap:8px;
+  flex-shrink:0;
+}
+.commands__password-label{
+  font-size:12px;
+  color:#8f92a3;
+  white-space:nowrap;
+}
+.commands__password-stepper{
+  display:inline-flex;
+  align-items:center;
+  gap:2px;
+  padding:2px;
+  border-radius:9px;
+  background:#16161c;
+  border:1px solid #323442;
+}
+.commands button.commands__password-step{
+  width:26px;
+  height:26px;
+  padding:0;
+  border-radius:6px;
+  border:0;
+  background:transparent;
+  color:#d8dae4;
+  font-size:15px;
+  line-height:1;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  transition:background 120ms ease,transform 100ms ease-out;
+}
+.commands button.commands__password-step:hover:not(:disabled){background:#2a2d3d;}
+.commands button.commands__password-step:active:not(:disabled){transform:scale(0.94);}
+.commands__password-length-num{
+  min-width:30px;
+  text-align:center;
+  font-size:13px;
+  font-weight:600;
+  font-variant-numeric:tabular-nums;
+  color:#f4f4f8;
+}
+.commands__password-chips{
+  display:flex;
+  align-items:center;
+  gap:5px;
+  flex-shrink:0;
+}
+.commands__password-chip{
+  font-size:12px;
+  padding:4px 9px;
+  transition:background 120ms ease,border-color 120ms ease,transform 100ms ease-out;
+}
+.commands__password-chip:active:not(:disabled){transform:scale(0.96);}
+@media (max-width: 680px){
+  .commands .palette__hints{gap:6px 10px;}
+}
+.commands__hint-action{cursor:pointer;}
+html[data-app-theme='light'] .commands__password-card{
+  background:#ffffff;
+  border-color:#d4d8e3;
+}
+html[data-app-theme='light'] .commands__password-value{color:#12121a;}
+html[data-app-theme='light'] .commands__password-char--digit{color:#3451d1;}
+html[data-app-theme='light'] .commands__password-char--symbol{color:#c05621;}
+html[data-app-theme='light'] .commands button.commands__password-refresh{
+  background:#f4f5f9;
+  border-color:#ccd3de;
+  color:#484c5c;
+}
+html[data-app-theme='light'] .commands button.commands__password-refresh:hover{
+  background:#e3e7ff;
+  border-color:#5164f2;
+  color:#12121a;
+}
+html[data-app-theme='light'] .commands__password-meta{color:#5e6170;}
+html[data-app-theme='light'] .commands__password-meter span{background:#dadde6;}
+html[data-app-theme='light'] .commands__password-meter--weak span.is-filled{background:#e03131;}
+html[data-app-theme='light'] .commands__password-meter--fair span.is-filled{background:#d97706;}
+html[data-app-theme='light'] .commands__password-meter--strong span.is-filled{background:#1b9e5a;}
+html[data-app-theme='light'] .commands__password-meter--very-strong span.is-filled{background:#0ca678;}
+html[data-app-theme='light'] .commands__password-strength{color:#222430;}
+html[data-app-theme='light'] .commands__password-label{color:#5e6170;}
+html[data-app-theme='light'] .commands__password-stepper{
+  background:#ffffff;
+  border-color:#ccd3de;
+}
+html[data-app-theme='light'] .commands button.commands__password-step{color:#222430;}
+html[data-app-theme='light'] .commands button.commands__password-step:hover:not(:disabled){background:#e7eaf4;}
+html[data-app-theme='light'] .commands__password-length-num{color:#12121a;}
+@media (prefers-reduced-motion: reduce){
+  .commands button.commands__password-refresh,
+  .commands__password-refresh-icon,
+  .commands__password-meter span,
+  .commands button.commands__password-step,
+  .commands__password-chip{transition:none;}
+}

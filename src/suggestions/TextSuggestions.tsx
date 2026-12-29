@@ -88,6 +88,8 @@ export function TextSuggestions(){
   };
   const spell=!pending?view.spell??null:null;
   const spellCandidates=spell?spell.candidates.slice(0,5):[];
+  const spellSelected=typeof spell?.selected==="number"?spell.selected:null;
+  const spellAltHint=spellCandidates.length>1?`Alt+1–${spellCandidates.length}`:"Alt+1";
   const spellHeaderTitle=spell?(spell.mode==="corrected"?"Автозамена":spell.mode==="learn"?"Личный словарь":"Правописание"):(pending?"Поля шаблона":"Шаблоны");
   const spellHeaderQuery=spell?(spell.mode==="corrected"&&spell.corrected?`${spell.original} → ${spell.corrected}`:spell.original):(pending?.title??view.query);
   const keepFocus=(e:{preventDefault:()=>void})=>e.preventDefault();
@@ -102,14 +104,14 @@ export function TextSuggestions(){
       </div>
       {pages>1?<div className="text-suggestions__pages"><button type="button" aria-label="Предыдущие поля" disabled={busy||page===0} onClick={()=>setPage(p=>p-1)}>←</button><span>Поля {page*pageSize+1}–{Math.min((page+1)*pageSize,labels.length)} из {labels.length}</span><button type="button" aria-label="Следующие поля" disabled={busy||page>=pages-1} onClick={()=>setPage(p=>p+1)}>→</button></div>:null}
       <div className="text-suggestions__form-actions"><button type="button" disabled={busy} onClick={()=>action("cancel-pending")}>Отмена</button><button type="submit" autoFocus={!labels.length} disabled={busy}>{busy?"Вставка…":"Вставить"}</button></div>
-    </form>:spell?(spell.mode==="ambiguous"?<div className="text-suggestions__spell-list" role="listbox" aria-label="Варианты исправления" aria-activedescendant={`spell-option-${spell.selected}`}>
-      {spellCandidates.map((candidate,i)=><button type="button" role="option" id={`spell-option-${i}`} aria-selected={i===spell.selected} key={`${candidate}-${i}`} className={`text-suggestions__spell-row${i===spell.selected?" is-selected":""}`}
+    </form>:spell?(spell.mode==="ambiguous"?<div className="text-suggestions__spell-list" role="listbox" aria-label="Варианты исправления" aria-activedescendant={spellSelected!==null?`spell-option-${spellSelected}`:undefined}>
+      {spellCandidates.map((candidate,i)=><button type="button" role="option" id={`spell-option-${i}`} aria-selected={spellSelected===i} key={`${candidate}-${i}`} className={`text-suggestions__spell-row${spellSelected===i?" is-selected":""}`}
         onMouseDown={keepFocus} onClick={()=>action("spell-choose",i)} title={candidate}>
         <span className="text-suggestions__spell-word">{candidate}</span>
         <kbd className="text-suggestions__spell-kbd">Alt+{i+1}</kbd>
       </button>)}
-      <button type="button" role="option" id={`spell-option-${spellCandidates.length}`} aria-selected={spell.selected===spellCandidates.length}
-        className={`text-suggestions__spell-row text-suggestions__spell-row--dict${spell.selected===spellCandidates.length?" is-selected":""}`}
+      <button type="button" role="option" id={`spell-option-${spellCandidates.length}`} aria-selected={spellSelected===spellCandidates.length}
+        className={`text-suggestions__spell-row text-suggestions__spell-row--dict${spellSelected===spellCandidates.length?" is-selected":""}`}
         onMouseDown={keepFocus} onClick={()=>action("spell-add-dict")} title={`Добавить «${spell.original}» в словарь`}>
         <span className="text-suggestions__spell-word">+ Добавить «{spell.original}» в словарь</span>
         <kbd className="text-suggestions__spell-kbd">Alt+D</kbd>
@@ -131,6 +133,6 @@ export function TextSuggestions(){
         <span className="text-suggestions__title">{hit.title||"Без названия"}</span><span className="text-suggestions__preview">{hit.preview}</span>
       </button>)}
     </div>}
-    <footer>{pending?<><span><kbd>Enter</kbd> вставить</span><span><kbd>Esc</kbd> отменить</span></>:spell?(spell.mode==="ambiguous"?<><span><kbd>↑</kbd><kbd>↓</kbd> выбор</span><span><kbd>Enter</kbd> вставить</span><span><kbd>Esc</kbd> закрыть</span></>:spell.mode==="corrected"?<><span><kbd>⌫</kbd> отменить с пробелом</span><span><kbd>Alt+D</kbd> в словарь</span><span><kbd>Esc</kbd> скрыть</span></>:<><span><kbd>Alt+D</kbd> добавить</span><span><kbd>Esc</kbd> пропустить</span></>):<><span><kbd>↑</kbd><kbd>↓</kbd> выбор</span><span><kbd>Enter</kbd> вставить</span><span><kbd>Esc</kbd> закрыть</span></>}</footer>
+    <footer>{pending?<><span><kbd>Enter</kbd> вставить</span><span><kbd>Esc</kbd> отменить</span></>:spell?(spell.mode==="ambiguous"?(spellSelected!==null?<><span><kbd>↑</kbd><kbd>↓</kbd> выбор</span><span><kbd>Enter</kbd> {spellSelected<spellCandidates.length?"вставить":"добавить"}</span><span><kbd>Esc</kbd> закрыть</span></>:<><span><kbd>{spellAltHint}</kbd> вставить</span><span><kbd>↑</kbd><kbd>↓</kbd> выбор</span><span><kbd>Esc</kbd> закрыть</span></>):spell.mode==="corrected"?<><span><kbd>⌫</kbd> отменить с пробелом</span><span><kbd>Alt+D</kbd> в словарь</span><span><kbd>Esc</kbd> скрыть</span></>:<><span><kbd>Alt+D</kbd> добавить</span><span><kbd>Esc</kbd> пропустить</span></>):<><span><kbd>↑</kbd><kbd>↓</kbd> выбор</span><span><kbd>Enter</kbd> вставить</span><span><kbd>Esc</kbd> закрыть</span></>}</footer>
   </section>;
 }

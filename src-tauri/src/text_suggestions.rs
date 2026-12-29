@@ -890,7 +890,7 @@ mod tests {
                 original: "кют".into(),
                 corrected: None,
                 candidates: vec!["кот".into(), "кит".into()],
-                selected: 0,
+                selected: None,
             }),
             ..Default::default()
         };

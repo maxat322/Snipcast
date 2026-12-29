@@ -16,6 +16,10 @@ const clock=(seconds:number)=>{const n=Math.max(0,seconds);return `${Math.floor(
 const size=(bytes:number)=>`${(bytes/1048576).toFixed(1).replace(".",",")} МБ`;
 const clamp=(v:number,a:number,b:number)=>Math.max(a,Math.min(b,v));
 const TRIM_HANDLE_WIDTH=16;
+const videoFileName=(ext:string,now=new Date())=>{
+  const p=(n:number)=>String(n).padStart(2,"0");
+  return `Запись ${now.getFullYear()}-${p(now.getMonth()+1)}-${p(now.getDate())} ${p(now.getHours())}-${p(now.getMinutes())}-${p(now.getSeconds())}.${ext}`;
+};
 export function VideoIcon({name}:{name:"play"|"pause"|"stop"|"close"|"crop"|"save"|"video"|"sound"}) {
   const paths:Record<typeof name,ReactNode>={
     play:<path d="m8 5 11 7-11 7Z"/>,pause:<><path d="M8 5v14M16 5v14"/></>,stop:<rect x="6" y="6" width="12" height="12" rx="1"/>,
@@ -130,7 +134,7 @@ export function VideoEditor(){
   const exportOptions=()=>({startMs:Math.round(start*1000),endMs:Math.round(end*1000),...pixels,format,quality,gifWidth,gifFps});
   const saveVideo=async(loc?:{name:string;path:string})=>{
     if(!status||!ready||busy||cropOn)return;setError("");video.current?.pause();setDialogBusy(true);
-    try{const path=loc?await invoke<string>("snipcast_capture_save_path",{dir:loc.path,ext:format}):await save({defaultPath:`Запись ${new Date().toISOString().slice(0,10)}.${format}`,filters:[{name:format==="gif"?"GIF-анимация":"Видео MP4",extensions:[format]}]});
+    try{const path=loc?await invoke<string>("snipcast_capture_save_path",{dir:loc.path,ext:format}):await save({defaultPath:videoFileName(format),filters:[{name:format==="gif"?"GIF-анимация":"Видео MP4",extensions:[format]}]});
       if(!path)return;
       await invoke<string>("snipcast_video_export",{path,options:exportOptions()});await getCurrentWindow().close();
     }catch(e){setError(String(e));}finally{setDialogBusy(false);}

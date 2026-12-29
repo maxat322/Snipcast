@@ -34,6 +34,9 @@ impl Default for ItemConfig {
 fn default_true() -> bool {
     true
 }
+fn default_password_length() -> u8 {
+    8
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
@@ -55,6 +58,16 @@ pub struct Config {
     pub target_language: String,
     #[serde(default)]
     pub language_usage: BTreeMap<String, u32>,
+    #[serde(default = "default_password_length")]
+    pub password_length: u8,
+    #[serde(default = "default_true")]
+    pub password_uppercase: bool,
+    #[serde(default = "default_true")]
+    pub password_lowercase: bool,
+    #[serde(default = "default_true")]
+    pub password_digits: bool,
+    #[serde(default = "default_true")]
+    pub password_symbols: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -89,6 +102,11 @@ impl Default for Config {
             source_language: "en".into(),
             target_language: "ru".into(),
             language_usage: BTreeMap::new(),
+            password_length: 8,
+            password_uppercase: true,
+            password_lowercase: true,
+            password_digits: true,
+            password_symbols: true,
         }
     }
 }
@@ -117,6 +135,49 @@ pub struct Runtime {
     pub scanning: AtomicBool,
     pub error: Mutex<String>,
     pub usage: Mutex<BTreeMap<String, (u64, i64)>>,
+    saved_heights: Mutex<BTreeMap<String, f64>>,
+}
+const NORMAL_MIN_WIDTH: f64 = 624.0;
+const NORMAL_MIN_HEIGHT: f64 = 320.0;
+const NORMAL_DEFAULT_HEIGHT: f64 = 400.0;
+const COMPACT_MIN_HEIGHT: f64 = 232.0;
+const COMPACT_HEIGHT: f64 = 256.0;
+
+pub fn set_window_compact(app: &AppHandle, w: &tauri::WebviewWindow, compact: bool) {
+    let rt = app.state::<Runtime>();
+    let label = w.label().to_string();
+    let scale = w.scale_factor().unwrap_or(1.0);
+    let current = w
+        .inner_size()
+        .map(|s| s.to_logical::<f64>(scale))
+        .unwrap_or(tauri::LogicalSize::new(728.0, NORMAL_DEFAULT_HEIGHT));
+    let mut saved = rt.saved_heights.lock().unwrap();
+    if compact {
+        saved
+            .entry(label)
+            .or_insert_with(|| current.height.max(NORMAL_MIN_HEIGHT));
+        let _ = w.set_min_size(Some(tauri::Size::Logical(tauri::LogicalSize::new(
+            NORMAL_MIN_WIDTH,
+            COMPACT_MIN_HEIGHT,
+        ))));
+        let _ = w.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+            current.width.max(NORMAL_MIN_WIDTH),
+            COMPACT_HEIGHT,
+        )));
+    } else if let Some(height) = saved.remove(&label) {
+        let _ = w.set_min_size(Some(tauri::Size::Logical(tauri::LogicalSize::new(
+            NORMAL_MIN_WIDTH,
+            NORMAL_MIN_HEIGHT,
+        ))));
+        let _ = w.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+            current.width.max(NORMAL_MIN_WIDTH),
+            height.max(NORMAL_MIN_HEIGHT),
+        )));
+    }
+}
+
+pub fn restore_window_height(app: &AppHandle, w: &tauri::WebviewWindow) {
+    set_window_compact(app, w, false);
 }
 #[derive(Clone, Serialize)]
 pub struct OpenRequest {
@@ -157,6 +218,12 @@ pub fn entries(app: &AppHandle) -> Vec<Entry> {
             "translate translation перевод",
         ),
         ("calculator", "Калькулятор", "🧮", "calculator вычислить"),
+        (
+            "password",
+            "Генератор пароля",
+            "🔑",
+            "password generator пароль генератор",
+        ),
         ("templates", "Палитра шаблонов", "▤", "templates snippets"),
         ("screenshot", "Скриншот", "▣", "screenshot capture снимок"),
         ("video", "Запись экрана", "⏺", "video record видео"),
@@ -257,6 +324,16 @@ pub fn validate(cfg: &crate::data::AppConfig) -> Result<(), String> {
     }
     if !(6..=10).contains(&cfg.commands.emoji_columns) || cfg.commands.storage_mb < 32 {
         return Err("Проверьте количество колонок и лимит хранилища (не менее 32 МБ)".into());
+    }
+    if !(4..=64).contains(&cfg.commands.password_length) {
+        return Err("Длина пароля должна быть от 4 до 64 символов".into());
+    }
+    if !(cfg.commands.password_uppercase
+        || cfg.commands.password_lowercase
+        || cfg.commands.password_digits
+        || cfg.commands.password_symbols)
+    {
+        return Err("Выберите хотя бы один набор символов для генератора пароля".into());
     }
     Ok(())
 }
@@ -372,7 +449,7 @@ pub fn show(app: &AppHandle, section: &str) -> Result<(), String> {
     let rt = app.state::<Runtime>();
     crate::refresh_paste_target(app);
     let w = app.get_webview_window(WINDOW).ok_or("Окно инструмента недоступно")?;
-    let title=match section {"clipboard"=>"Буфер обмена","emoji"=>"Emoji","translate"=>"Переводчик","calculator"=>"Калькулятор",_=>return Err("Неизвестный инструмент".into())};
+    let title=match section {"clipboard"=>"Буфер обмена","emoji"=>"Emoji","translate"=>"Переводчик","calculator"=>"Калькулятор","password"=>"Генератор пароля",_=>return Err("Неизвестный инструмент".into())};
     let _=w.set_title(&format!("{title} — Snipcast"));
     let mut opening = rt.opening.lock().unwrap();
     if (w.is_visible().unwrap_or(false) && *rt.section.lock().unwrap() == section)
@@ -387,6 +464,7 @@ pub fn show(app: &AppHandle, section: &str) -> Result<(), String> {
     opening.serial += 1;
     let request = OpenRequest { id: opening.serial, section: section.into() };
     opening.pending = Some(request.clone());
+    set_window_compact(app, &w, section == "password");
     frame(&w);
     w.center().map_err(|e| e.to_string())?;
     app.emit_to(WINDOW, "snipcast://commands-open", request).map_err(|e| e.to_string())?;
@@ -425,7 +503,7 @@ pub fn execute(app: &AppHandle, id: &str) -> Result<(), String> {
     if config(app).items.get(id).is_some_and(|i| !i.enabled) {
         return Err("Команда отключена".into());
     }
-    if ["clipboard", "emoji", "translate", "calculator"].contains(&id) {
+    if ["clipboard", "emoji", "translate", "calculator", "password"].contains(&id) {
         return show(app, id);
     }
     if id == "screenshot" {
@@ -539,7 +617,7 @@ pub fn snipcast_commands_refresh(app: AppHandle) {
 }
 #[tauri::command]
 pub fn snipcast_commands_section(app: AppHandle, section: String) {
-    if ["root", "clipboard", "emoji", "translate", "calculator"].contains(&section.as_str()) {
+    if ["root", "clipboard", "emoji", "translate", "calculator", "password"].contains(&section.as_str()) {
         let rt = app.state::<Runtime>();
         let opening = rt.opening.lock().unwrap();
         if opening.pending.is_none() {
@@ -550,6 +628,14 @@ pub fn snipcast_commands_section(app: AppHandle, section: String) {
 #[tauri::command]
 pub fn snipcast_commands_hide(app: AppHandle) {
     hide(&app)
+}
+#[tauri::command]
+pub fn snipcast_commands_window_mode(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    compact: bool,
+) {
+    set_window_compact(&app, &window, compact);
 }
 #[tauri::command]
 pub fn snipcast_commands_hotkeys_pause(app: AppHandle) {
@@ -647,6 +733,30 @@ mod tests {
         assert_eq!(c.items["emoji"].hotkey, "Alt+E");
         assert!(c.language_usage.is_empty());
         assert!(c.enabled && c.applications_enabled && c.clipboard_quick_multi_paste);
+        assert_eq!(c.password_length, 8);
+        assert!(
+            c.password_uppercase
+                && c.password_lowercase
+                && c.password_digits
+                && c.password_symbols
+        );
+    }
+    #[test]
+    fn password_settings_validation() {
+        let mut cfg = crate::data::AppConfig::default();
+        assert!(validate(&cfg).is_ok());
+        cfg.commands.password_length = 3;
+        assert!(validate(&cfg).is_err());
+        cfg.commands.password_length = 65;
+        assert!(validate(&cfg).is_err());
+        cfg.commands.password_length = 12;
+        cfg.commands.password_uppercase = false;
+        cfg.commands.password_lowercase = false;
+        cfg.commands.password_digits = false;
+        cfg.commands.password_symbols = false;
+        assert!(validate(&cfg).is_err());
+        cfg.commands.password_digits = true;
+        assert!(validate(&cfg).is_ok());
     }
     #[test]
     fn group_switches_preserve_items_and_control_bindings() {
@@ -661,7 +771,7 @@ mod tests {
         assert!(!command_enabled(&cfg.commands, "app:test"));
         cfg.commands.enabled = false;
         assert!(bindings(&cfg).is_empty());
-        for id in ["emoji", "clipboard", "translate", "calculator", "app:test"] {
+        for id in ["emoji", "clipboard", "translate", "calculator", "password", "app:test"] {
             assert!(!command_enabled(&cfg.commands, id));
         }
         for id in ["root", "templates", "settings", "command-settings", "quit", "unified"] {

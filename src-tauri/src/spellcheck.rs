@@ -161,7 +161,8 @@ pub struct SpellPopupView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corrected: Option<String>,
     pub candidates: Vec<String>,
-    pub selected: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2868,17 +2869,28 @@ mod tests {
 
     #[test]
     fn spell_popup_view_omits_none_corrected() {
-        let view = SpellPopupView {
+        let view_none = SpellPopupView {
             mode: "ambiguous".into(),
             original: "привте".into(),
             corrected: None,
             candidates: vec!["привет".into()],
-            selected: 0,
+            selected: None,
         };
-        let val = serde_json::to_value(&view).unwrap();
-        assert!(val.get("corrected").is_none());
-        let roundtrip: SpellPopupView = serde_json::from_value(val).unwrap();
-        assert_eq!(roundtrip, view);
+        let val_none = serde_json::to_value(&view_none).unwrap();
+        assert!(val_none.get("corrected").is_none());
+        assert!(val_none.get("selected").is_none());
+        let roundtrip_none: SpellPopupView = serde_json::from_value(val_none).unwrap();
+        assert_eq!(roundtrip_none, view_none);
+
+        let view_some = SpellPopupView {
+            selected: Some(0),
+            ..view_none
+        };
+        let val_some = serde_json::to_value(&view_some).unwrap();
+        assert!(val_some.get("corrected").is_none());
+        assert_eq!(val_some.get("selected"), Some(&serde_json::json!(0)));
+        let roundtrip_some: SpellPopupView = serde_json::from_value(val_some).unwrap();
+        assert_eq!(roundtrip_some, view_some);
     }
 
     #[test]

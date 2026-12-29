@@ -426,9 +426,15 @@ html.pin-root #root {
   pointer-events: none;
 }
 
+.capture__ui[data-panels-hidden] > :is(.capture__toolbar, .capture__opts, .capture__quick) {
+  visibility: hidden;
+}
+
 .capture__toolbar {
   position: absolute;
   display: flex;
+  flex-wrap: wrap;
+  width: max-content;
   align-items: flex-start;
   gap: 2px;
   padding: 6px 8px;
@@ -530,7 +536,71 @@ html.pin-root #root {
   background: #3a3a44;
 }
 
-/* Опции инструмента (цвет, толщина) — под правым краем панели */
+/* Колонка сбоку от области и низкая строка внутри неё. */
+.capture__toolbar:not([data-layout="row"]) .capture__btn {
+  position: relative;
+  min-width: 40px;
+  min-height: 0;
+}
+
+/* Подписи убираем, только когда для них нет места. Название остаётся
+   в подсказке кнопки и для программ чтения с экрана. */
+.capture__toolbar:is([data-layout="column-icons"], [data-layout="compact"]):not(:has(.capture__video-config)) .capture__btn > span {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.capture__toolbar[data-layout^="column"] {
+  flex-flow: column nowrap;
+  align-items: stretch;
+  padding: 6px;
+}
+
+.capture__toolbar[data-layout^="column"] .capture__btn {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 8px;
+}
+
+.capture__toolbar[data-layout^="column"] .capture__btn > span {
+  margin-inline-end: auto;
+  white-space: nowrap;
+}
+
+.capture__toolbar[data-layout^="column"] .capture__tool-key {
+  margin-top: 0;
+}
+
+.capture__toolbar[data-layout^="column"] .capture__toolbar-grip {
+  width: auto;
+  height: 22px;
+  min-height: 0;
+  margin: 0 0 2px;
+}
+
+.capture__toolbar[data-layout^="column"] .capture__toolbar-grip svg {
+  transform: rotate(90deg);
+}
+
+.capture__toolbar[data-layout^="column"] .capture__toolbar-sep {
+  width: auto;
+  height: 1px;
+  margin: 4px 8px;
+}
+
+.capture__toolbar[data-layout^="column"] .capture__video-config {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+/* Опции инструмента (цвет, толщина) — рядом с панелью, напротив своей кнопки */
 .capture__opts {
   position: absolute;
   display: flex;
